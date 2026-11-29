@@ -98,7 +98,17 @@
     const stats = document.getElementById("stats");
 
     const STATUS_LABELS = { empty: "ריק", unindexed: "לא מקוטלג" };
-    const getShelfCount = (letter) => ["d", "e", "f", "g"].includes(letter.toLowerCase()) ? 3 : 5;
+    // Shelf counts come from shelf_config.json; these values are only a fallback if that file can't be loaded.
+    let shelfConfig = { default: 5, letters: { d: 3, e: 3, f: 3, g: 3 }, columns: {} };
+    const getShelfCount = (colId, letter) => {
+      const id = colId.toLowerCase();
+      const base = id.replace(/_\d+$/, "");
+      const cols = shelfConfig.columns || {};
+      if (cols[id] != null) return cols[id];
+      if (cols[base] != null) return cols[base];
+      const byLetter = (shelfConfig.letters || {})[letter.toLowerCase()];
+      return byLetter != null ? byLetter : (shelfConfig.default || 5);
+    };
     const formatDewey = (v) => (!v.includes(".") && /^\d{4,}/.test(v.trim())) ? v.trim().slice(0, 3) + "." + v.trim().slice(3) : v.trim();
 
     function lookupCatalog(code, vol) {
@@ -148,18 +158,25 @@
     }
 
     async function init() {
-      const [svgRes, catRes] = await Promise.all([
+      const [svgRes, catRes, cfgRes] = await Promise.all([
         fetch("library_map.svg"),
         fetch("catalog_index.json").catch(() => null),
+        fetch("shelf_config.json", { cache: "no-store" }).catch(() => null),
       ]);
       mapWrapper.innerHTML = await svgRes.text();
       if (catRes && catRes.ok) catalog = await catRes.json();
+      if (cfgRes && cfgRes.ok) {
+        try { shelfConfig = await cfgRes.json(); }
+        catch (e) { console.warn("shelf_config.json is not valid JSON, using fallback", e); }
+      } else {
+        console.warn("shelf_config.json not found, using fallback shelf counts");
+      }
 
       mapWrapper.querySelectorAll("svg [id]").forEach((el) => {
         const cleanId = el.id.trim();
         const m = cleanId.match(colRegex);
         if (m) {
-          columns.set(cleanId, { id: cleanId, letter: m[1], shelfCount: getShelfCount(m[1]), el });
+          columns.set(cleanId, { id: cleanId, letter: m[1], shelfCount: getShelfCount(cleanId, m[1]), el });
           el.classList.add("col-node");
           el.style.pointerEvents = "all";
           el.addEventListener("click", (e) => { e.stopPropagation(); openDrawer(cleanId); });
