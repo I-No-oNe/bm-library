@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="he" dir="rtl">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Library Map Indexer</title>
+  <title>מיפוי מדפים</title>
   <script src="config.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <style>
@@ -12,7 +12,7 @@
     body { margin:0; height:100dvh; display:flex; flex-direction:column; background:var(--bg); color:var(--text); overflow:hidden; }
     header { background:var(--card); border-bottom:1px solid var(--border); padding:8px 14px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; z-index:20; }
     .legend { display:flex; gap:10px; font-size:12px; align-items:center; flex-wrap:wrap; }
-    .dot { width:10px; height:10px; border-radius:50%; display:inline-block; margin-right:4px; }
+    .dot { width:10px; height:10px; border-radius:50%; display:inline-block; margin-inline-end:6px; vertical-align:-1px; }
     button { border:1px solid var(--border); background:var(--card); color:var(--text); padding:7px 11px; border-radius:8px; font-size:13px; font-weight:600; cursor:pointer; }
     button.primary { background:var(--blue); color:#fff; border-color:var(--blue); }
     button.edit { background:#fef3c7; color:#92400e; border-color:#fcd34d; }
@@ -23,7 +23,7 @@
     .col-node { cursor:pointer; }
     .col-complete, .col-complete * { fill:#22c55e !important; stroke:#15803d !important; }
     .col-selected, .col-selected * { stroke:#2563eb !important; stroke-width:3px !important; }
-    #drawer { width:430px; max-width:100%; background:var(--card); border-left:1px solid var(--border); display:flex; flex-direction:column; z-index:30; box-shadow:-4px 0 20px rgba(0,0,0,.08); }
+    #drawer { width:430px; max-width:100%; background:var(--card); border-right:1px solid var(--border); display:flex; flex-direction:column; z-index:30; box-shadow:4px 0 20px rgba(0,0,0,.08); }
     #drawer.hidden { display:none; }
     .drawer-header { padding:10px 14px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
     .drawer-header h2 { margin:0; font-size:17px; }
@@ -32,7 +32,8 @@
     .shelf-card.verified { background:#f0fdf4; border-color:#86efac; }
     .shelf-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; font-weight:700; font-size:13px; }
     .inputs-row { display:flex; gap:5px; align-items:center; margin-bottom:5px; }
-    .inputs-row input { padding:8px 5px; border:1px solid #d1d5db; border-radius:7px; font-size:15px; font-family:monospace; text-align:center; }
+    .inputs-row input { padding:8px 5px; border:1px solid #d1d5db; border-radius:7px; font-size:15px; font-family:monospace; text-align:center; direction:ltr; }
+    .inputs-row input::placeholder { direction:rtl; }
     .inputs-row input.code-in { flex:2; min-width:74px; }
     .inputs-row input.vol-in { flex:1; min-width:42px; max-width:54px; }
     .inputs-row input:disabled { background:#e5e7eb; color:#374151; }
@@ -43,20 +44,20 @@
     .drawer-footer { padding:10px 14px; border-top:1px solid var(--border); display:flex; gap:8px; }
     .drawer-footer button { flex:1; min-height:42px; font-size:14px; }
     @media (max-width:768px) {
-      #drawer { position:fixed; left:0; right:0; bottom:0; width:100%; height:75dvh; border-left:none; border-top:1px solid var(--border); border-radius:16px 16px 0 0; }
+      #drawer { position:fixed; left:0; right:0; bottom:0; width:100%; height:75dvh; border-right:none; border-top:1px solid var(--border); border-radius:16px 16px 0 0; }
     }
   </style>
 </head>
 <body>
   <header>
     <div class="legend">
-      <strong>Indexer</strong>
-      <span><i class="dot" style="background:#d1d5db"></i>Open</span>
-      <span><i class="dot" style="background:#22c55e"></i>Indexed</span>
+      <strong>מיפוי מדפים</strong>
+      <span><i class="dot" style="background:#d1d5db"></i>טרם מופה</span>
+      <span><i class="dot" style="background:#22c55e"></i>ממופה</span>
     </div>
     <div style="display:flex;gap:8px;align-items:center;">
-      <span id="stats" style="font-size:12px;color:var(--muted);">Loading...</span>
-      <button id="exportBtn">Export JSON</button>
+      <span id="stats" style="font-size:12px;color:var(--muted);">טוען...</span>
+      <button id="exportBtn">ייצוא JSON</button>
     </div>
   </header>
 
@@ -64,7 +65,7 @@
     <main id="mapWrapper"></main>
     <aside id="drawer" class="hidden">
       <div class="drawer-header">
-        <h2 id="drawerTitle">Column —</h2>
+        <h2 id="drawerTitle">עמודה —</h2>
         <button id="closeBtn">✕</button>
       </div>
       <div id="shelfList" class="shelf-list"></div>
@@ -82,7 +83,7 @@
     let sessionId = localStorage.getItem("lib_indexer_session");
     if (!sessionId) { sessionId = crypto.randomUUID(); localStorage.setItem("lib_indexer_session", sessionId); }
 
-    const colRegex = /^([a-zA-Z])(\d+)(_\d+)?$/;
+    const colRegex = /^([a-zA-Z]+)(\d+)(_\d+)?$/;
     const columns = new Map();
     let latestSubs = new Map(); // "colId|shelfNum" -> latest row
     let catalog = [];
@@ -96,6 +97,7 @@
     const drawerFooter = document.getElementById("drawerFooter");
     const stats = document.getElementById("stats");
 
+    const STATUS_LABELS = { empty: "ריק", unindexed: "לא מקוטלג" };
     const getShelfCount = (letter) => ["d", "e", "f", "g"].includes(letter.toLowerCase()) ? 3 : 5;
     const formatDewey = (v) => (!v.includes(".") && /^\d{4,}/.test(v.trim())) ? v.trim().slice(0, 3) + "." + v.trim().slice(3) : v.trim();
 
@@ -188,7 +190,7 @@
         col.el.classList.remove("col-complete");
         if (getColumnState(col.id).status === "complete") { col.el.classList.add("col-complete"); done++; }
       });
-      stats.textContent = `${done}/${columns.size} indexed`;
+      stats.textContent = `${done}/${columns.size} עמודות ממופות`;
     }
 
     document.getElementById("closeBtn").onclick = () => {
@@ -203,7 +205,7 @@
       activeColId = colId;
       isEditingExisting = false;
       columns.get(colId).el.classList.add("col-selected");
-      drawerTitle.textContent = `Column ${colId.toUpperCase()}`;
+      drawerTitle.textContent = `עמודה ${colId.toUpperCase()}`;
       renderDrawer();
       drawer.classList.remove("hidden");
     }
@@ -219,7 +221,7 @@
 
       const rows = Array.from({ length: col.shelfCount }, (_, i) => ({
         num: i + 1,
-        label: `Shelf ${i + 1}`,
+        label: `מדף ${i + 1}`,
         sub: colState.shelves ? colState.shelves[i] : null,
       }));
 
@@ -234,20 +236,20 @@
         card.innerHTML = `
           <div class="shelf-top">
             <span>${r.label}</span>
-            <span style="font-size:11px;color:${isComplete ? "#15803d" : "#6b7280"}">${isLocked ? "Saved ✓" : "Required"}</span>
+            <span style="font-size:11px;color:${isComplete ? "#15803d" : "#6b7280"}">${isLocked ? "נשמר ✓" : "חובה"}</span>
           </div>
           <div class="inputs-row">
-            <input type="text" inputmode="decimal" class="code-in start-in" placeholder="Left 503.42" />
-            <input type="number" inputmode="numeric" min="1" class="vol-in start-vol" placeholder="Vol" />
+            <input type="text" inputmode="decimal" class="code-in start-in" placeholder="התחלה 503.42" dir="ltr" />
+            <input type="number" inputmode="numeric" min="1" class="vol-in start-vol" placeholder="כרך" />
             <span>–</span>
-            <input type="text" inputmode="decimal" class="code-in end-in" placeholder="Right 503.89" />
-            <input type="number" inputmode="numeric" min="1" class="vol-in end-vol" placeholder="Vol" />
+            <input type="text" inputmode="decimal" class="code-in end-in" placeholder="סוף 503.89" dir="ltr" />
+            <input type="number" inputmode="numeric" min="1" class="vol-in end-vol" placeholder="כרך" />
           </div>
           <div class="cat-fb"></div>
           <div class="mode-toggles">
-            <button type="button" class="mode-btn active" data-m="indexed">Range</button>
-            <button type="button" class="mode-btn" data-m="empty">Empty</button>
-            <button type="button" class="mode-btn" data-m="unindexed">Unindexed</button>
+            <button type="button" class="mode-btn active" data-m="indexed">טווח</button>
+            <button type="button" class="mode-btn" data-m="empty">ריק</button>
+            <button type="button" class="mode-btn" data-m="unindexed">לא מקוטלג</button>
           </div>
         `;
 
@@ -264,7 +266,7 @@
             eIn.value = r.sub.end_code; eVol.value = r.sub.end_vol || "";
           } else {
             [sIn, sVol, eIn, eVol].forEach((inp) => (inp.disabled = true));
-            sIn.placeholder = r.sub.status.toUpperCase();
+            sIn.placeholder = STATUS_LABELS[r.sub.status] || r.sub.status;
           }
         } else if (idx === 0 && prevPrefill) {
           sIn.value = prevPrefill.code;
@@ -296,7 +298,7 @@
             endTouched = true;
             eIn.value = formatDewey(eIn.value);
             const cat = lookupCatalog(eIn.value, parseInt(eVol.value, 10) || 0);
-            fb.textContent = eIn.value.length >= 6 ? (cat.exists ? (cat.next ? `✓ Next: ${cat.next.code}${cat.next.vol ? " v." + cat.next.vol : ""}` : "✓ End of catalog") : "? Not in catalog") : "";
+            fb.textContent = eIn.value.length >= 6 ? (cat.exists ? (cat.next ? `✓ הבא: \u2066${cat.next.code}\u2069${cat.next.vol ? " כר' " + cat.next.vol : ""}` : "✓ סוף הקטלוג") : "? לא בקטלוג") : "";
             if ((eIn.value.match(/\d/g) || []).length >= 5) advanceFocus(r.num);
           };
           eVol.oninput = () => syncNextShelf(r.num);
@@ -310,13 +312,13 @@
       if (isLocked) {
         const editBtn = document.createElement("button");
         editBtn.className = "edit";
-        editBtn.textContent = "Edit / Correct Column";
+        editBtn.textContent = "ערוך/תקן עמודה";
         editBtn.onclick = () => { isEditingExisting = true; renderDrawer(); };
         drawerFooter.appendChild(editBtn);
       } else {
         const subBtn = document.createElement("button");
         subBtn.className = "primary";
-        subBtn.textContent = `Save All ${col.shelfCount} Shelves`;
+        subBtn.textContent = `שמירת כל ${col.shelfCount} המדפים`;
         subBtn.onclick = saveColumn;
         drawerFooter.appendChild(subBtn);
 
@@ -369,7 +371,7 @@
         if (mode === "indexed") {
           const start = c.querySelector(".start-in").value.trim();
           const end = c.querySelector(".end-in").value.trim();
-          if (!start || !end) { alert(`Please fill out all shelves before saving (missing Shelf ${num}).`); return; }
+          if (!start || !end) { alert(`יש למלא את כל המדפים לפני השמירה (חסר מדף ${num}).`); return; }
           rows.push({
             column_id: activeColId, shelf_num: num, status: "indexed",
             start_code: start, start_vol: parseInt(c.querySelector(".start-vol").value, 10) || null,
@@ -386,7 +388,7 @@
       const { error } = await db.from("shelf_submissions").insert(rows);
       btn.disabled = false;
       if (error) {
-        alert("Error: " + error.message);
+        alert("שגיאה: " + error.message);
       } else {
         isEditingExisting = false;
         await reloadData();
