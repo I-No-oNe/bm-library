@@ -68,7 +68,8 @@
     .book-card:hover { border-color:var(--blue); box-shadow:0 3px 10px rgba(37,99,235,.08); }
     .book-info { flex:1; min-width:0; }
     .book-title { font-size:16px; font-weight:700; margin:0 0 4px 0; }
-    .book-alt { font-size:13px; color:var(--muted); margin-bottom:4px; direction:ltr; text-align:right; }
+    .book-alt { font-size:13px; color:var(--muted); margin-bottom:4px; }
+    .book-contrib { font-size:13px; color:#374151; margin:-3px 0 6px; }
     .book-author { font-size:14px; color:#1f2937; margin-bottom:6px; }
     .book-tags { display:flex; gap:6px; flex-wrap:wrap; font-size:12px; }
     .tag { background:#f3f4f6; color:#374151; padding:3px 8px; border-radius:6px; }
@@ -307,9 +308,9 @@
         card.innerHTML = `
           <div class="book-info">
             <h2 class="book-title">${escapeHtml(b.title || "ללא כותר")}</h2>
-            ${b.alt_title ? `<div class="book-alt">${escapeHtml(b.alt_title)}</div>` : ""}
-            ${b.in_book ? `<div class="book-alt" style="direction:rtl;">בתוך: ${escapeHtml(b.in_book)}</div>` : ""}
-            ${b.author ? `<div class="book-author">${escapeHtml(b.author)}</div>` : ""}
+            ${b.in_book ? `<div class="book-alt">בתוך: ${escapeHtml(b.in_book)}</div>` : ""}
+            ${authorLine(b) ? `<div class="book-author">${escapeHtml(authorLine(b))}</div>` : ""}
+            ${b.contributors ? `<div class="book-contrib">מחבר נוסף: ${escapeHtml(b.contributors)}</div>` : ""}
             <div class="book-tags">${tags.join("")}</div>
           </div>
           <span class="code-badge">${escapeHtml(b.code)}</span>
@@ -340,6 +341,12 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && !bookModal.classList.contains("hidden")) closeBookModal();
     });
+
+    // "ר' שלמה יצחקי (רש"י)": the author's name, with the nickname in brackets when there is one
+    function authorLine(b) {
+      if (b.author && b.nickname) return `${b.author} (${b.nickname})`;
+      return b.author || b.nickname || "";
+    }
 
     function escapeHtml(s) {
       return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
