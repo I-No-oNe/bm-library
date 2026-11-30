@@ -182,9 +182,7 @@
 
     async function init() {
       try {
-        const FIVE_MIN = 5 * 60 * 1000;
-        const version = Math.floor(Date.now() / FIVE_MIN);
-        const res = await fetch(`${CATALOG_FILE}?v=${version}`);
+        const res = await fetch(CATALOG_FILE);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const rawBooks = await res.json();
 
