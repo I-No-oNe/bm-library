@@ -1,5 +1,5 @@
 {
   "default": 5,
   "letters": { "d": 3, "e": 3, "f": 3, "g": 3 },
-  "columns": { "f10": 4 }
+  "columns": { "f10": 4 , "d3": 4}
 }
