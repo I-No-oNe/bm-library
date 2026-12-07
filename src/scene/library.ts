@@ -18,6 +18,7 @@ import {
   Fog,
   Group,
   HemisphereLight,
+  InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
   Mesh,
@@ -138,7 +139,9 @@ function arcSlab(
   shape.absarc(cx, cz, rb, from - pad / rb, until + pad / rb, false);
   shape.absarc(cx, cz, ra, until + pad / ra, from - pad / ra, true);
   shape.closePath();
-  const g = new ExtrudeGeometry(shape, { depth: h, bevelEnabled: false, curveSegments: 12 });
+  // Arcs get twice curveSegments points: one per 0.08 rad sags under 3 mm at these radii
+  const curveSegments = Math.max(1, Math.ceil((until - from) / 0.16));
+  const g = new ExtrudeGeometry(shape, { depth: h, bevelEnabled: false, curveSegments });
   return g.rotateX(Math.PI / 2).translate(0, y + h, 0);
 }
 
@@ -181,10 +184,13 @@ export class LibraryScene {
   private obstacles: { c: Vector3; hx: number; hz: number }[] = [];
   private tableSpots: Vector3[] = [];
   private floorMesh!: Mesh;
+  private bookCells: { center: Vector3; near: InstancedMesh; far: InstancedMesh }[] = [];
   private closed: { x: number; z: number }[][] = []; // closed areas' outlines, off the walking route
   private walk: { blocked: Uint8Array; cols: number; rows: number } | null = null;
   private routeMat = new MeshBasicMaterial({ color: "#ffb84a", toneMapped: false, transparent: true, opacity: 0.9 });
   private needsRender = true;
+  /** full pixel ratio, used at rest; frames in motion draw at 1x, a third of the pixels on phones */
+  private dpr = 1;
   private insets = { right: 0, bottom: 0 };
   private size = { w: 1, h: 1 };
   private disposed = false;
@@ -196,7 +202,8 @@ export class LibraryScene {
   ) {
     const coarse = matchMedia("(pointer: coarse)").matches;
     this.renderer = new WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, coarse ? 1.75 : 2));
+    this.dpr = Math.min(devicePixelRatio, coarse ? 1.75 : 2);
+    this.renderer.setPixelRatio(this.dpr);
     this.renderer.outputColorSpace = SRGBColorSpace;
     this.renderer.toneMapping = ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.95;
@@ -477,7 +484,7 @@ export class LibraryScene {
         const rb = arc.r + o.position.z;
         const th = phi + o.position.x / arc.r;
         bent.position.set(arc.c.x + rb * Math.cos(th), o.position.y, arc.c.z + rb * Math.sin(th));
-        bent.rotation.set(0, -Math.PI / 2 - th, o.rotation.z); // local x runs along +th, so a lean keeps its direction
+        bent.rotation.set(0, -Math.PI / 2 - th + o.rotation.y, o.rotation.z);
         bent.scale.copy(o.scale);
         bent.updateMatrix();
         return bent.matrix.clone();
@@ -488,6 +495,11 @@ export class LibraryScene {
         const base = PLINTH + k * col.gap + BOARD;
         const maxH = col.gap - BOARD - 0.025;
         for (const side of arc ? [arc.face] : [1, -1]) {
+          // Books only have faces that can be seen: turn each so its front (+z) faces the aisle.
+          // A half turn mirrors local x, so a lean flips sign to keep resting on the neighbour.
+          const flip = arc ? side > 0 : side < 0;
+          const ry = flip ? Math.PI : 0;
+          const ls = flip ? -1 : 1;
           const tall = rand() < 0.3; // some shelves hold folio volumes (Shas, Rambam)
           const fill = rand() < 0.03 ? 0.3 + rand() * 0.2 : 0.82 + rand() * 0.17; // shelves are full, as in the library
           const end = -inner / 2 + inner * fill;
@@ -503,7 +515,7 @@ export class LibraryScene {
             color.offsetHSL((rand() - 0.5) * 0.02, (rand() - 0.5) * 0.1, (rand() - 0.75) * 0.08);
             for (let i = 0; i < run && x + t < Math.min(end, inner / 2); i++) {
               tmp.position.set(x + t / 2, base + h / 2, side * (col.depth / 2 - 0.012 - dd / 2));
-              tmp.rotation.set(0, 0, 0);
+              tmp.rotation.set(0, ry, 0);
               tmp.scale.set(t, h, dd);
               tmp.updateMatrix();
               matrices.push(place(tmp));
@@ -527,7 +539,7 @@ export class LibraryScene {
                 y + t / 2,
                 side * (col.depth / 2 - 0.012 - dd / 2),
               );
-              tmp.rotation.set(0, 0, 0);
+              tmp.rotation.set(0, ry, 0);
               tmp.scale.set(l, t, dd);
               tmp.updateMatrix();
               matrices.push(place(tmp));
@@ -547,7 +559,7 @@ export class LibraryScene {
               base + (h / 2) * Math.cos(lean) + (t / 2) * Math.sin(lean),
               side * (col.depth / 2 - 0.012 - dd / 2),
             );
-            tmp.rotation.set(0, 0, lean); // top rests against its neighbour
+            tmp.rotation.set(0, ry, lean * ls); // top rests against its neighbour
             tmp.scale.set(t, h, dd);
             tmp.updateMatrix();
             matrices.push(place(tmp));
@@ -557,19 +569,54 @@ export class LibraryScene {
       }
     }
 
-    const books = new InstancedMesh(
-      new BoxGeometry(1, 1, 1),
-      new MeshStandardMaterial({ map: spineTexture(aniso), roughness: 0.78, metalness: 0.02 }),
-      matrices.length,
-    );
+    // Books per 5 m floor cell, so cells off screen are skipped. Each cell has two meshes over the same
+    // instances: near, the five faces you can see, and far, only front and top (spines and tops are all
+    // that reads from a distance). tick() picks one by distance.
+    const box = new BoxGeometry(1, 1, 1); // faces: +x, -x, +y, -y, +z, -z
+    const faces = (keep: number[]) => {
+      const g = box.clone();
+      const idx = g.index!.array;
+      g.setIndex(keep.flatMap((f) => Array.from(idx.slice(f * 6, f * 6 + 6))));
+      g.clearGroups();
+      return g;
+    };
+    const nearGeo = faces([0, 1, 2, 4]); // no back (against the case) or bottom (on the shelf)
+    const farGeo = faces([2, 4]);
+    box.dispose();
+    const mat = new MeshStandardMaterial({ map: spineTexture(aniso), roughness: 0.78, metalness: 0.02 });
+    const CELL = 5;
+    const cells = new Map<string, number[]>();
     matrices.forEach((mx, i) => {
-      books.setMatrixAt(i, mx);
-      books.setColorAt(i, colors[i]!);
+      const key = `${Math.floor(mx.elements[12]! / CELL)},${Math.floor(mx.elements[14]! / CELL)}`;
+      const ids = cells.get(key);
+      if (ids) ids.push(i);
+      else cells.set(key, [i]);
     });
-    books.castShadow = false;
-    books.receiveShadow = true;
-    books.computeBoundingSphere();
-    this.scene.add(books);
+    for (const ids of cells.values()) {
+      const m = new Float32Array(ids.length * 16);
+      const c = new Float32Array(ids.length * 3);
+      const center = new Vector3();
+      ids.forEach((id, k) => {
+        matrices[id]!.toArray(m, k * 16);
+        colors[id]!.toArray(c, k * 3);
+        center.x += matrices[id]!.elements[12]! / ids.length;
+        center.z += matrices[id]!.elements[14]! / ids.length;
+      });
+      const at = new InstancedBufferAttribute(m, 16);
+      const tint = new InstancedBufferAttribute(c, 3);
+      const [near, far] = [nearGeo, farGeo].map((g) => {
+        const mesh = new InstancedMesh(g, mat, ids.length);
+        mesh.instanceMatrix = at;
+        mesh.instanceColor = tint;
+        mesh.castShadow = false;
+        mesh.receiveShadow = true;
+        mesh.computeBoundingSphere();
+        this.scene.add(mesh);
+        return mesh;
+      });
+      far!.visible = false;
+      this.bookCells.push({ center: center.setY(1), near: near!, far: far! });
+    }
   }
 
   /** Which ends of each row of round cases are open ends (they get a solid striped end panel). */
@@ -1382,7 +1429,18 @@ export class LibraryScene {
       this.needsRender = true;
     }
     const animating = settling;
+    const ratio = moved ? Math.min(this.dpr, 1) : this.dpr;
+    if (this.renderer.getPixelRatio() !== ratio) {
+      this.renderer.setPixelRatio(ratio); // resizes the drawing buffer, so the frame must be redrawn
+      this.needsRender = true;
+    }
     if (moved || animating || this.needsRender) {
+      const eye = this.camera.position;
+      for (const cell of this.bookCells) {
+        const near = cell.center.distanceToSquared(eye) < 12 * 12;
+        cell.near.visible = near;
+        cell.far.visible = !near;
+      }
       this.renderer.render(this.scene, this.camera);
       this.labels.render(this.scene, this.camera);
       this.needsRender = false;
