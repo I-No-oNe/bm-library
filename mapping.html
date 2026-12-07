@@ -44,6 +44,9 @@
     .mode-btn.active { background:#1f2937; color:#fff; border-color:#1f2937; }
     .drawer-footer { padding:10px 14px; border-top:1px solid var(--border); display:flex; gap:8px; }
     .drawer-footer button { flex:1; min-height:42px; font-size:14px; }
+    #configWarning { display:none; background:#fef3c7; color:#92400e; border-bottom:1px solid #fcd34d; padding:8px 14px; font-size:13px; font-weight:600; }
+    #configWarning.show { display:block; }
+    .drawer-header .shelf-source { font-size:12px; color:var(--muted); font-weight:500; margin-top:2px; }
     @media (max-width:768px) {
       #drawer { position:fixed; left:0; right:0; bottom:0; width:100%; height:75dvh; border-right:none; border-top:1px solid var(--border); border-radius:16px 16px 0 0; }
     }
@@ -62,11 +65,16 @@
     </div>
   </header>
 
+  <div id="configWarning"></div>
+
   <div class="workspace">
     <main id="mapWrapper"></main>
     <aside id="drawer" class="hidden">
       <div class="drawer-header">
-        <h2 id="drawerTitle">עמודה —</h2>
+        <div>
+          <h2 id="drawerTitle">עמודה —</h2>
+          <div class="shelf-source" id="shelfSource"></div>
+        </div>
         <button id="closeBtn">✕</button>
       </div>
       <div id="shelfList" class="shelf-list"></div>
@@ -97,6 +105,9 @@
     const shelfList = document.getElementById("shelfList");
     const drawerFooter = document.getElementById("drawerFooter");
     const stats = document.getElementById("stats");
+    const shelfSourceEl = document.getElementById("shelfSource");
+    const configWarning = document.getElementById("configWarning");
+    let configLoaded = false;
 
     const STATUS_LABELS = { empty: "ריק", unindexed: "לא מקוטלג" };
     // Shelf counts come from shelf_config.json; these values are only a fallback if that file can't be loaded.
@@ -110,6 +121,20 @@
       const byLetter = (shelfConfig.letters || {})[letter.toLowerCase()];
       return byLetter != null ? byLetter : (shelfConfig.default || 5);
     };
+    // Where a column's shelf count comes from, shown under the drawer title
+    function shelfSourceText(colId, letter, n) {
+      if (!configLoaded) return `${n} מדפים · ברירת מחדל (shelf_config.json לא נטען)`;
+      const id = colId.toLowerCase(), base = id.replace(/_\d+$/, "");
+      const cols = shelfConfig.columns || {};
+      if (cols[id] != null || cols[base] != null) return `${n} מדפים · עמודה מוגדרת ב-shelf_config.json`;
+      if ((shelfConfig.letters || {})[letter.toLowerCase()] != null) return `${n} מדפים · לפי האות ${letter.toUpperCase()} ב-shelf_config.json`;
+      return `${n} מדפים · ברירת המחדל ב-shelf_config.json`;
+    }
+    function showConfigWarning(msg) {
+      configWarning.textContent = `⚠ ${msg} — לכן נקבעו 3 מדפים לעמודות \u2066D–G\u2069 ו-5 מדפים לשאר. יש לתקן את הקובץ.`;
+      configWarning.classList.add("show");
+    }
+
     const formatDewey = (v) => (!v.includes(".") && /^\d{4,}/.test(v.trim())) ? v.trim().slice(0, 3) + "." + v.trim().slice(3) : v.trim();
 
     function lookupCatalog(code, vol) {
@@ -167,10 +192,14 @@
       mapWrapper.innerHTML = await svgRes.text();
       if (catRes && catRes.ok) catalog = await catRes.json();
       if (cfgRes && cfgRes.ok) {
-        try { shelfConfig = await cfgRes.json(); }
-        catch (e) { console.warn("shelf_config.json is not valid JSON, using fallback", e); }
+        try { shelfConfig = await cfgRes.json(); configLoaded = true; }
+        catch (e) {
+          console.warn("shelf_config.json is not valid JSON, using fallback", e);
+          showConfigWarning("הקובץ shelf_config.json אינו JSON תקין (פסיק או מירכאה חסרים?)");
+        }
       } else {
         console.warn("shelf_config.json not found, using fallback shelf counts");
+        showConfigWarning("הקובץ shelf_config.json לא נמצא");
       }
 
       mapWrapper.querySelectorAll("svg [id]").forEach((el) => {
@@ -224,6 +253,8 @@
       isEditingExisting = false;
       columns.get(colId).el.classList.add("col-selected");
       drawerTitle.textContent = `עמודה ${colId.toUpperCase()}`;
+      const col = columns.get(colId);
+      shelfSourceEl.textContent = shelfSourceText(colId, col.letter, col.shelfCount);
       renderDrawer();
       drawer.classList.remove("hidden");
     }
