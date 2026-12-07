@@ -40,8 +40,8 @@ import {
   Vector3,
   Vector4,
   WebGLRenderer,
+  Shape,
   type Material,
-  type Shape,
 } from "three";
 import CameraControls from "camera-controls";
 import { CSS2DObject, CSS2DRenderer } from "three/addons/renderers/CSS2DRenderer.js";
@@ -338,16 +338,14 @@ export class LibraryScene {
       m: Matrix4,
     ) => to.push(new BoxGeometry(sx, sy, sz).translate(x, y, z).applyMatrix4(m));
 
-    let stagger = 0;
     for (const col of this.columns.values()) {
       const m = this.placement(col);
       const { width: W, depth: D, height: H, shelves: n } = col;
       const round = ROUND.test(col.id);
-      box(wood, BOARD, H, D, -W / 2 + BOARD / 2, H / 2, 0, m);
-      box(wood, BOARD, H, D, W / 2 - BOARD / 2, H / 2, 0, m);
-      // Neighbouring round tops overlap at the corners: stagger them by a hair so they don't flicker
-      const lift = round ? (stagger++ % 4) * 0.0015 : 0;
-      box(round ? accent : wood, W + 0.02, TOP, D + 0.02, 0, H - TOP / 2 + lift, 0, m);
+      // Side boards stop under the top: sharing its top face made them z-fight
+      box(wood, BOARD, H - TOP, D, -W / 2 + BOARD / 2, (H - TOP) / 2, 0, m);
+      box(wood, BOARD, H - TOP, D, W / 2 - BOARD / 2, (H - TOP) / 2, 0, m);
+      if (!round) box(wood, W + 0.02, TOP, D + 0.02, 0, H - TOP / 2, 0, m); // round tops: one curved piece below
       box(wood, W - 2 * BOARD, PLINTH, D - 0.05, 0, PLINTH / 2, 0, m);
       // centre panel: cases are double-sided
       box(backs, W - 2 * BOARD, H - PLINTH - TOP, 0.012, 0, PLINTH + (H - PLINTH - TOP) / 2, 0, m);
@@ -363,6 +361,7 @@ export class LibraryScene {
         }
       }
     }
+    accent.push(...this.roundTops());
     const mat = (o: ConstructorParameters<typeof MeshStandardMaterial>[0]) => new MeshStandardMaterial(o);
     const woodMap = woodTexture(aniso);
     for (const [parts, material] of [
@@ -372,8 +371,10 @@ export class LibraryScene {
       [tags, mat({ color: "#d9672a", roughness: 0.7 })],
     ] as const) {
       if (!parts.length) continue;
-      const mesh = new Mesh(mergeGeometries(parts), material);
-      parts.forEach((p) => p.dispose());
+      // Extruded tops are non-indexed, boxes are indexed: merging needs one kind
+      const flat = parts.map((g) => (g.index ? g.toNonIndexed() : g));
+      const mesh = new Mesh(mergeGeometries(flat), material);
+      [...parts, ...flat].forEach((p) => p.dispose());
       mesh.castShadow = parts !== tags;
       mesh.receiveShadow = true;
       this.scene.add(mesh);
@@ -454,20 +455,88 @@ export class LibraryScene {
     this.scene.add(books);
   }
 
-  /** A round table with black office chairs in the middle of each round reading area. */
-  private buildTables(): Vector3[] {
-    const top: BufferGeometry[] = [];
-    const black: BufferGeometry[] = [];
-    // Each letter (d1 to d12) is a half ring; two half rings facing each other make one reading circle
+  /**
+   * The round areas: each letter (d1 to d12) is a half ring made of two concentric rows of cases,
+   * d1 to d6 outside and d7 to d12 inside. Returns every row with its own exactly fitted centre.
+   */
+  private ringRows() {
     const halves = new Map<string, Column[]>();
     for (const col of this.columns.values()) {
       if (ROUND.test(col.id)) halves.set(col.id[0]!, [...(halves.get(col.id[0]!) ?? []), col]);
     }
+    const rows: { half: string; center: Vector3; r: number; cols: Column[] }[] = [];
+    for (const [half, cols] of halves) {
+      const rough = circleCenter(cols.map((col) => ({ x: col.center.x, y: col.center.z })));
+      if (!rough) continue;
+      const depth = Math.max(...cols.map((col) => col.depth));
+      const dist = (col: Column) => Math.hypot(col.center.x - rough.x, col.center.z - rough.y);
+      const groups: Column[][] = [];
+      for (const col of [...cols].sort((a, b) => dist(a) - dist(b))) {
+        const g = groups.at(-1);
+        if (g && dist(col) - dist(g[0]!) < depth / 2) g.push(col);
+        else groups.push([col]);
+      }
+      for (const g of groups) {
+        const fit = g.length >= 3 ? circleCenter(g.map((col) => ({ x: col.center.x, y: col.center.z }))) : rough;
+        if (!fit) continue;
+        const center = new Vector3(fit.x, 0, fit.y);
+        const r = g.reduce((t, col) => t + center.distanceTo(col.center.clone().setY(0)), 0) / g.length;
+        rows.push({ half, center, r, cols: g });
+      }
+    }
+    return rows;
+  }
+
+  /** One solid curved counter top over each half ring (both rows of cases), as in the library. */
+  private roundTops(): BufferGeometry[] {
+    const halves = new Map<
+      string,
+      { c: Vector3; r0: number; r1: number; angles: number[]; pads: number[]; H: number }
+    >();
+    for (const { half, center: c, r, cols } of this.ringRows()) {
+      const h = halves.get(half) ?? { c, r0: Infinity, r1: 0, angles: [], pads: [], H: 0 };
+      for (const col of cols) {
+        h.angles.push(Math.atan2(col.center.z - h.c.z, col.center.x - h.c.x));
+        h.pads.push(col.width / 2 / r);
+        // Chord-shaped cases poke past the arc at their outer corners: reach out to cover them
+        h.r1 = Math.max(h.r1, Math.hypot(r + col.depth / 2, col.width / 2) + 0.015);
+        h.r0 = Math.min(h.r0, r - col.depth / 2 - 0.015);
+        h.H = Math.max(h.H, col.height);
+      }
+      halves.set(half, h);
+    }
+    return [...halves.values()].map(({ c, r0, r1, angles, pads, H }) => {
+      // Unwrap angles around their mean so a ring crossing ±π stays one arc
+      const mid = Math.atan2(
+        angles.reduce((t, a) => t + Math.sin(a), 0),
+        angles.reduce((t, a) => t + Math.cos(a), 0),
+      );
+      const rel = angles.map((a) => Math.atan2(Math.sin(a - mid), Math.cos(a - mid)));
+      const pad = Math.max(...pads);
+      const a0 = mid + Math.min(...rel) - pad;
+      const a1 = mid + Math.max(...rel) + pad;
+      const shape = new Shape();
+      shape.absarc(c.x, c.z, r1, a0, a1, false);
+      shape.absarc(c.x, c.z, r0, a1, a0, true);
+      shape.closePath();
+      const g = new ExtrudeGeometry(shape, { depth: TOP, bevelEnabled: false, curveSegments: 64 });
+      return g.rotateX(Math.PI / 2).translate(0, H, 0);
+    });
+  }
+
+  /** A round table with black office chairs in the middle of each round reading area. */
+  private buildTables(): Vector3[] {
+    const top: BufferGeometry[] = [];
+    const black: BufferGeometry[] = [];
+    // Two half rings facing each other make one reading circle: its table stands between their centres
+    const halves = new Map<string, { center: Vector3; cols: Column[] }>();
+    for (const row of this.ringRows()) {
+      const h = halves.get(row.half);
+      if (!h) halves.set(row.half, { center: row.center.clone(), cols: [...row.cols] });
+      else h.cols.push(...row.cols); // rows share a centre
+    }
     const circles: { center: Vector3; cols: Column[] }[] = [];
-    for (const cols of halves.values()) {
-      const fit = circleCenter(cols.map((col) => ({ x: col.center.x, y: col.center.z })));
-      if (!fit) continue;
-      const center = new Vector3(fit.x, 0, fit.y);
+    for (const { center, cols } of halves.values()) {
       const twin = circles.find((c) => c.center.distanceTo(center) < 4);
       if (twin) {
         twin.center.lerp(center, 0.5);
@@ -609,7 +678,8 @@ export class LibraryScene {
       const col = this.columns.get(h.col);
       if (col) this.addShelfGlow(col, Math.min(Math.max(h.shelf, 1), col.shelves), h === hits[0]);
     }
-    for (const col of cols) this.addBeacon(col);
+    // Several beams add up to white when seen from above: share the brightness out
+    for (const col of cols) this.addBeacon(col, 0.4 / Math.sqrt(cols.length));
     this.focusedAt = this.timer.getElapsed();
     this.addLabel(cols[0]!, label);
 
@@ -643,8 +713,12 @@ export class LibraryScene {
       const c = box.getCenter(new Vector3());
       const r = Math.max(2.5, box.getSize(new Vector3()).length() / 2);
       const avgFront = cols.reduce((a, col) => a.add(col.front), new Vector3()).normalize();
-      const dir = avgFront.lengthSq() > 0.1 ? avgFront.setY(1.1).normalize() : new Vector3(0.3, 1, 0.6).normalize();
-      const dist = (r / Math.sin((this.camera.fov * Math.PI) / 360)) * 1.1;
+      // Low enough to look into the shelves rather than onto the counter tops
+      const dir = avgFront.lengthSq() > 0.1 ? avgFront.setY(0.7).normalize() : new Vector3(0.3, 1, 0.6).normalize();
+      // Fit the group into the visible part of the canvas, in whichever direction is narrower (portrait phones)
+      const tan = Math.tan((BASE_FOV * Math.PI) / 360) / this.size.h;
+      const fit = Math.min(tan * (this.size.w - this.insets.right), tan * (this.size.h - this.insets.bottom));
+      const dist = (r / Math.sin(Math.atan(fit))) * 0.9;
       const pos = c.clone().addScaledVector(dir, dist);
       this.flyTo(pos, c.clone().setY(c.y * 0.5), animate);
     }
@@ -718,19 +792,26 @@ export class LibraryScene {
     // Warm light on the back of the niche: the books stay dark and crisp in front of it
     const back = new PlaneGeometry(inner, h - 0.004);
     if (sign < 0) back.rotateY(Math.PI); // face the aisle
-    back.translate(0, y + h / 2, sign * 0.008).applyMatrix4(m);
-    const backMat = new MeshBasicMaterial({ color: GOLD, transparent: true, opacity: 0.85, depthWrite: false });
+    back.translate(0, y + h / 2, sign * 0.014).applyMatrix4(m); // clear of the centre panel: no z-fighting
+    // Vivid amber, outside tone mapping, so it reads against the pale maple
+    const backMat = new MeshBasicMaterial({
+      color: "#ffae3d",
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+      toneMapped: false,
+    });
     this.highlight.add(new Mesh(back, backMat));
-    this.pulse.push({ mat: backMat, base: 0.85 });
+    this.pulse.push({ mat: backMat, base: 0.95 });
 
     // Gold frame around the opening: two lit strips and two side posts
-    const stripMat = new MeshBasicMaterial({ color: GOLD });
+    const stripMat = new MeshBasicMaterial({ color: "#ffc95e", toneMapped: false });
     const frontZ = sign * (col.depth / 2 + 0.008);
     const parts = [
-      new BoxGeometry(inner, 0.014, 0.012).translate(0, y - BOARD / 2, frontZ),
-      new BoxGeometry(inner, 0.014, 0.012).translate(0, y + h - 0.004, frontZ),
-      new BoxGeometry(0.012, h, 0.012).translate(-inner / 2, y + h / 2, frontZ),
-      new BoxGeometry(0.012, h, 0.012).translate(inner / 2, y + h / 2, frontZ),
+      new BoxGeometry(inner + 0.024, 0.024, 0.014).translate(0, y - BOARD / 2, frontZ),
+      new BoxGeometry(inner + 0.024, 0.024, 0.014).translate(0, y + h - 0.004, frontZ),
+      new BoxGeometry(0.024, h, 0.014).translate(-inner / 2, y + h / 2, frontZ),
+      new BoxGeometry(0.024, h, 0.014).translate(inner / 2, y + h / 2, frontZ),
     ];
     for (const g of parts) this.highlight.add(new Mesh(g.applyMatrix4(m), stripMat));
 
@@ -744,7 +825,7 @@ export class LibraryScene {
     this.spot.intensity = 14;
   }
 
-  private addBeacon(col: Column) {
+  private addBeacon(col: Column, strength: number) {
     const grad = document.createElement("canvas");
     grad.width = 2;
     grad.height = 128;
@@ -759,7 +840,7 @@ export class LibraryScene {
       color: GOLD,
       alphaMap: new CanvasTexture(grad),
       transparent: true,
-      opacity: 0.4,
+      opacity: strength,
       blending: AdditiveBlending,
       depthWrite: false,
       side: DoubleSide,
@@ -770,7 +851,7 @@ export class LibraryScene {
       .addScaledVector(col.front, col.depth / 4)
       .setY(col.height + 2.5);
     this.highlight.add(beam);
-    this.pulse.push({ mat: beamMat, base: 0.4 });
+    this.pulse.push({ mat: beamMat, base: strength });
 
     const ring = new Mesh(
       new RingGeometry(0.85, 1, 64),
