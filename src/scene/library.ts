@@ -121,6 +121,16 @@ interface FocusHit {
 
 const prefersReducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+/** Annular sector around (cx, cz) from radius ra to rb and angle from to until, standing from y to y + h. */
+function arcSlab(cx: number, cz: number, ra: number, rb: number, from: number, until: number, y: number, h: number) {
+  const shape = new Shape();
+  shape.absarc(cx, cz, rb, from, until, false);
+  shape.absarc(cx, cz, ra, until, from, true);
+  shape.closePath();
+  const g = new ExtrudeGeometry(shape, { depth: h, bevelEnabled: false, curveSegments: 12 });
+  return g.rotateX(Math.PI / 2).translate(0, y + h, 0);
+}
+
 export function webglAvailable(): boolean {
   try {
     return !!document.createElement("canvas").getContext("webgl2");
@@ -148,6 +158,8 @@ export class LibraryScene {
   /** Lit only while a shelf is found. Always in the scene: adding a light later recompiles every shader. */
   private spot = new SpotLight("#ffd9a0", 0, 4.5, Math.PI / 7, 0.6, 1.2);
   private focusedAt = 0;
+  /** Round cases: the centre and radius of the arc each one stands on. */
+  private arcs = new Map<string, { c: Vector3; r: number }>();
   private needsRender = true;
   private insets = { right: 0, bottom: 0 };
   private size = { w: 1, h: 1 };
@@ -289,6 +301,7 @@ export class LibraryScene {
     for (const col of this.columns.values()) col.front.copy(this.frontOf(col));
     floorMat.aoMap = this.contactShadows(w, d, this.buildTables());
 
+    for (const { center, r, cols } of this.ringRows()) for (const col of cols) this.arcs.set(col.id, { c: center, r });
     this.buildCases(aniso);
     this.buildBooks(aniso);
     this.buildHitBoxes();
@@ -338,27 +351,26 @@ export class LibraryScene {
       m: Matrix4,
     ) => to.push(new BoxGeometry(sx, sy, sz).translate(x, y, z).applyMatrix4(m));
 
+    const ends = this.rowEnds();
     for (const col of this.columns.values()) {
+      const arc = this.arcs.get(col.id);
+      if (arc) {
+        this.curvedCase(col, arc, ends.get(col.id) ?? [], { wood, backs, accent });
+        continue;
+      }
       const m = this.placement(col);
       const { width: W, depth: D, height: H, shelves: n } = col;
-      const round = ROUND.test(col.id);
       // Side boards stop under the top: sharing its top face made them z-fight
       box(wood, BOARD, H - TOP, D, -W / 2 + BOARD / 2, (H - TOP) / 2, 0, m);
       box(wood, BOARD, H - TOP, D, W / 2 - BOARD / 2, (H - TOP) / 2, 0, m);
-      if (!round) box(wood, W + 0.02, TOP, D + 0.02, 0, H - TOP / 2, 0, m); // round tops: one curved piece below
+      box(wood, W + 0.02, TOP, D + 0.02, 0, H - TOP / 2, 0, m);
       box(wood, W - 2 * BOARD, PLINTH, D - 0.05, 0, PLINTH / 2, 0, m);
       // centre panel: cases are double-sided
       box(backs, W - 2 * BOARD, H - PLINTH - TOP, 0.012, 0, PLINTH + (H - PLINTH - TOP) / 2, 0, m);
       for (let k = 0; k < n; k++) {
         const y = PLINTH + k * col.gap + BOARD / 2;
         box(wood, W - 2 * BOARD, BOARD, D - 0.01, 0, y, 0, m);
-        if (!round) for (const z of [-1, 1]) box(tags, W - 2 * BOARD, 0.011, 0.003, 0, y, z * (D / 2 - 0.002), m);
-      }
-      if (round) {
-        for (let i = 1; i <= 4; i++) {
-          const y = (H * i) / 5;
-          for (const x of [-1, 1]) box(accent, 0.004, 0.022, D * 0.86, x * (W / 2 + 0.002), y, 0, m);
-        }
+        for (const z of [-1, 1]) box(tags, W - 2 * BOARD, 0.011, 0.003, 0, y, z * (D / 2 - 0.002), m);
       }
     }
     accent.push(...this.roundTops());
@@ -387,8 +399,22 @@ export class LibraryScene {
     const colors: Color[] = [];
     const tmp = new Object3D();
 
+    const bent = new Object3D();
     for (const col of this.columns.values()) {
       const m = this.placement(col);
+      const arc = this.arcs.get(col.id);
+      const phi = arc ? Math.atan2(col.center.z - arc.c.z, col.center.x - arc.c.x) : 0;
+      // Straight cases place books along their length; round cases bend that line onto their arc
+      const place = (o: Object3D) => {
+        if (!arc) return new Matrix4().multiplyMatrices(m, o.matrix);
+        const rb = arc.r + o.position.z;
+        const th = phi + o.position.x / arc.r;
+        bent.position.set(arc.c.x + rb * Math.cos(th), o.position.y, arc.c.z + rb * Math.sin(th));
+        bent.rotation.set(0, Math.PI / 2 - th, o.rotation.z);
+        bent.scale.copy(o.scale);
+        bent.updateMatrix();
+        return bent.matrix.clone();
+      };
       const inner = col.width - 2 * BOARD - 0.01;
       const rowDepth = Math.min(0.26, col.depth / 2 - 0.03);
       for (let k = 0; k < col.shelves; k++) {
@@ -413,7 +439,7 @@ export class LibraryScene {
               tmp.rotation.set(0, 0, 0);
               tmp.scale.set(t, h, dd);
               tmp.updateMatrix();
-              matrices.push(new Matrix4().multiplyMatrices(m, tmp.matrix));
+              matrices.push(place(tmp));
               colors.push(run > 1 ? color.clone().offsetHSL(0, 0, (rand() - 0.5) * 0.015) : color);
               x += t + 0.0012;
             }
@@ -433,7 +459,7 @@ export class LibraryScene {
             tmp.rotation.set(0, 0, lean); // top rests against its neighbour
             tmp.scale.set(t, h, dd);
             tmp.updateMatrix();
-            matrices.push(new Matrix4().multiplyMatrices(m, tmp.matrix));
+            matrices.push(place(tmp));
             colors.push(SEFORIM[Math.floor(rand() * SEFORIM.length)]!.clone());
           }
         }
@@ -453,6 +479,70 @@ export class LibraryScene {
     books.receiveShadow = true;
     books.computeBoundingSphere();
     this.scene.add(books);
+  }
+
+  /** Which ends of each row of round cases are open ends (they get a solid striped end panel). */
+  private rowEnds() {
+    const ends = new Map<string, (-1 | 1)[]>();
+    for (const { center: c, cols } of this.ringRows()) {
+      const ang = (col: Column) => Math.atan2(col.center.z - c.z, col.center.x - c.x);
+      const mid = Math.atan2(
+        cols.reduce((t, col) => t + Math.sin(ang(col)), 0),
+        cols.reduce((t, col) => t + Math.cos(ang(col)), 0),
+      );
+      const rel = (col: Column) => Math.atan2(Math.sin(ang(col) - mid), Math.cos(ang(col) - mid));
+      const sorted = [...cols].sort((a, b) => rel(a) - rel(b));
+      const first = sorted[0]!,
+        last = sorted.at(-1)!;
+      ends.set(first.id, [...(ends.get(first.id) ?? []), -1]);
+      ends.set(last.id, [...(ends.get(last.id) ?? []), 1]);
+    }
+    return ends;
+  }
+
+  /**
+   * A round case built like the real ones: curved shelves and back, radial dividers, a recessed grey
+   * kick plate, and a solid maple end panel with grey stripes where a row ends.
+   */
+  private curvedCase(
+    col: Column,
+    { c, r }: { c: Vector3; r: number },
+    ends: (-1 | 1)[],
+    to: { wood: BufferGeometry[]; backs: BufferGeometry[]; accent: BufferGeometry[] },
+  ) {
+    const phi = Math.atan2(col.center.z - c.z, col.center.x - c.x);
+    const half = col.width / 2 / r;
+    const a0 = phi - half,
+      a1 = phi + half;
+    const r0 = r - col.depth / 2,
+      r1 = r + col.depth / 2;
+    const H = col.height - TOP;
+    const dBoard = BOARD / r; // a board's thickness as an angle
+
+    const sector = (ra: number, rb: number, from: number, until: number, y: number, h: number) =>
+      arcSlab(c.x, c.z, ra, rb, from, until, y, h);
+    // Board standing along the radius at angle a, pushed sideways by t
+    const radial = (a: number, len: number, y: number, h: number, thick: number, t = 0) => {
+      const rm = (r0 + r1) / 2;
+      return new BoxGeometry(len, h, thick)
+        .rotateY(-a)
+        .translate(c.x + rm * Math.cos(a) - t * Math.sin(a), y + h / 2, c.z + rm * Math.sin(a) + t * Math.cos(a));
+    };
+
+    to.wood.push(radial(a0 + dBoard / 2, col.depth, 0, H, BOARD), radial(a1 - dBoard / 2, col.depth, 0, H, BOARD));
+    to.backs.push(sector(r - 0.006, r + 0.006, a0 + dBoard, a1 - dBoard, PLINTH, H - PLINTH));
+    // Kick plate set back from both faces, grey like the library's
+    to.accent.push(sector(r0 + 0.04, r1 - 0.04, a0 + dBoard, a1 - dBoard, 0, PLINTH));
+    for (let k = 0; k < col.shelves; k++) {
+      to.wood.push(sector(r0 + 0.005, r1 - 0.005, a0 + dBoard, a1 - dBoard, PLINTH + k * col.gap, BOARD));
+    }
+    for (const side of ends) {
+      const a = side < 0 ? a0 : a1;
+      const out = side * 0.016; // the panel sits just outside the case end
+      to.wood.push(radial(a, col.depth + 0.02, 0, H, 0.03, out));
+      for (let i = 1; i <= 4; i++)
+        to.accent.push(radial(a, col.depth * 0.86, (H * i) / 5, 0.022, 0.004, out + side * 0.017));
+    }
   }
 
   /**
@@ -498,9 +588,8 @@ export class LibraryScene {
       for (const col of cols) {
         h.angles.push(Math.atan2(col.center.z - h.c.z, col.center.x - h.c.x));
         h.pads.push(col.width / 2 / r);
-        // Chord-shaped cases poke past the arc at their outer corners: reach out to cover them
-        h.r1 = Math.max(h.r1, Math.hypot(r + col.depth / 2, col.width / 2) + 0.015);
-        h.r0 = Math.min(h.r0, r - col.depth / 2 - 0.015);
+        h.r1 = Math.max(h.r1, r + col.depth / 2 + 0.02);
+        h.r0 = Math.min(h.r0, r - col.depth / 2 - 0.02);
         h.H = Math.max(h.H, col.height);
       }
       halves.set(half, h);
@@ -788,11 +877,42 @@ export class LibraryScene {
     const h = col.gap - BOARD;
     const sign = col.front.dot(new Vector3(Math.sin(col.angle), 0, Math.cos(col.angle))) > 0 ? 1 : -1;
     const inner = col.width - 2 * BOARD;
+    const arc = this.arcs.get(col.id);
 
     // Warm light on the back of the niche: the books stay dark and crisp in front of it
-    const back = new PlaneGeometry(inner, h - 0.004);
-    if (sign < 0) back.rotateY(Math.PI); // face the aisle
-    back.translate(0, y + h / 2, sign * 0.014).applyMatrix4(m); // clear of the centre panel: no z-fighting
+    let back: BufferGeometry;
+    let frame: BufferGeometry[];
+    if (arc) {
+      // Round case: the same glow and frame, bent onto its arc
+      const { c, r } = arc;
+      const phi = Math.atan2(col.center.z - c.z, col.center.x - c.x);
+      const out = col.front.dot(new Vector3(Math.cos(phi), 0, Math.sin(phi))) > 0 ? 1 : -1;
+      const half = inner / 2 / r;
+      const rb = r + out * 0.014;
+      const rf = r + out * (col.depth / 2 + 0.008);
+      back = arcSlab(c.x, c.z, rb - 0.001, rb + 0.001, phi - half, phi + half, y, h - 0.004);
+      const post = (a: number) =>
+        new BoxGeometry(0.014, h, 0.024)
+          .rotateY(-a)
+          .translate(c.x + rf * Math.cos(a), y + h / 2, c.z + rf * Math.sin(a));
+      frame = [
+        arcSlab(c.x, c.z, rf - 0.007, rf + 0.007, phi - half, phi + half, y - BOARD / 2 - 0.012, 0.024),
+        arcSlab(c.x, c.z, rf - 0.007, rf + 0.007, phi - half, phi + half, y + h - 0.016, 0.024),
+        post(phi - half),
+        post(phi + half),
+      ];
+    } else {
+      back = new PlaneGeometry(inner, h - 0.004);
+      if (sign < 0) back.rotateY(Math.PI); // face the aisle
+      back.translate(0, y + h / 2, sign * 0.014).applyMatrix4(m); // clear of the centre panel: no z-fighting
+      const frontZ = sign * (col.depth / 2 + 0.008);
+      frame = [
+        new BoxGeometry(inner + 0.024, 0.024, 0.014).translate(0, y - BOARD / 2, frontZ),
+        new BoxGeometry(inner + 0.024, 0.024, 0.014).translate(0, y + h - 0.004, frontZ),
+        new BoxGeometry(0.024, h, 0.014).translate(-inner / 2, y + h / 2, frontZ),
+        new BoxGeometry(0.024, h, 0.014).translate(inner / 2, y + h / 2, frontZ),
+      ].map((g) => g.applyMatrix4(m));
+    }
     // Vivid amber, outside tone mapping, so it reads against the pale maple
     const backMat = new MeshBasicMaterial({
       color: "#ffae3d",
@@ -806,14 +926,7 @@ export class LibraryScene {
 
     // Gold frame around the opening: two lit strips and two side posts
     const stripMat = new MeshBasicMaterial({ color: "#ffc95e", toneMapped: false });
-    const frontZ = sign * (col.depth / 2 + 0.008);
-    const parts = [
-      new BoxGeometry(inner + 0.024, 0.024, 0.014).translate(0, y - BOARD / 2, frontZ),
-      new BoxGeometry(inner + 0.024, 0.024, 0.014).translate(0, y + h - 0.004, frontZ),
-      new BoxGeometry(0.024, h, 0.014).translate(-inner / 2, y + h / 2, frontZ),
-      new BoxGeometry(0.024, h, 0.014).translate(inner / 2, y + h / 2, frontZ),
-    ];
-    for (const g of parts) this.highlight.add(new Mesh(g.applyMatrix4(m), stripMat));
+    for (const g of frame) this.highlight.add(new Mesh(g, stripMat));
 
     if (!lit) return;
     const target = this.shelfCenter(col, shelf);
