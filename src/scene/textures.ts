@@ -118,4 +118,17 @@ export function spineTexture(anisotropy: number): Texture {
   return finish(c, anisotropy);
 }
 
+/** Scene background: a soft vertical fade instead of a flat void. */
+export function backdropTexture(): Texture {
+  const [c, ctx] = canvas(2, 256);
+  const g = ctx.createLinearGradient(0, 0, 0, 256);
+  g.addColorStop(0, "#1c1f27");
+  g.addColorStop(1, "#0b0d11");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 2, 256);
+  const t = new CanvasTexture(c);
+  t.colorSpace = SRGBColorSpace;
+  return t;
+}
+
 export { rng };

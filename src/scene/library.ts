@@ -13,14 +13,11 @@ import {
   CylinderGeometry,
   DirectionalLight,
   DoubleSide,
-  EdgesGeometry,
   ExtrudeGeometry,
   Fog,
   Group,
   HemisphereLight,
   InstancedMesh,
-  LineBasicMaterial,
-  LineSegments,
   Matrix4,
   Mesh,
   MeshBasicMaterial,
@@ -52,7 +49,7 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { circleCenter } from "./geometry";
 import type { Plan } from "./plan";
-import { plankTexture, rng, spineTexture, woodTexture } from "./textures";
+import { backdropTexture, plankTexture, rng, spineTexture, woodTexture } from "./textures";
 
 CameraControls.install({
   THREE: { Vector2, Vector3, Vector4, Quaternion, Matrix4, Spherical, Box3, Sphere, Raycaster },
@@ -68,6 +65,7 @@ const GOLD = new Color("#f2c46b");
 const ROUND = /^[d-g]\d/; // the round reading areas
 const ACCENT = "#7b8697"; // grey-blue counter tops and trim, as in the library
 const BASE_FOV = 42;
+const PULSE_SECONDS = 4.5;
 
 // Seforim: mostly dark leather and cloth with gilt spines, plus a few brighter modern bindings.
 const SEFORIM = [
@@ -147,6 +145,9 @@ export class LibraryScene {
   private hitOrder: Column[] = [];
   private pulse: { mat: MeshBasicMaterial; base: number }[] = [];
   private rings: Mesh[] = [];
+  /** Lit only while a shelf is found. Always in the scene: adding a light later recompiles every shader. */
+  private spot = new SpotLight("#ffd9a0", 0, 4.5, Math.PI / 7, 0.6, 1.2);
+  private focusedAt = 0;
   private needsRender = true;
   private insets = { right: 0, bottom: 0 };
   private size = { w: 1, h: 1 };
@@ -173,7 +174,7 @@ export class LibraryScene {
     container.appendChild(this.labels.domElement);
 
     const bg = new Color("#0e1014");
-    this.scene.background = bg;
+    this.scene.background = backdropTexture();
     this.scene.fog = new Fog(bg, 45, 110);
     const pmrem = new PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -212,13 +213,19 @@ export class LibraryScene {
     // Floor
     const planks = plankTexture(aniso);
     planks.repeat.set(w / 2.4, d / 2.4);
-    const floor = new Mesh(
-      new PlaneGeometry(w, d),
-      new MeshStandardMaterial({ map: planks, roughness: 0.5, metalness: 0, envMapIntensity: 0.7 }),
-    );
+    const floorMat = new MeshStandardMaterial({ map: planks, roughness: 0.5, metalness: 0, envMapIntensity: 0.7 });
+    const floor = new Mesh(new PlaneGeometry(w, d), floorMat);
     floor.rotation.x = -Math.PI / 2;
     floor.receiveShadow = true;
     this.scene.add(floor);
+    // The model stands on a dark base, like an architect's maquette
+    const base = new Mesh(
+      new BoxGeometry(w + 1.2, 0.3, d + 1.2),
+      new MeshStandardMaterial({ color: "#1d2026", roughness: 0.8 }),
+    );
+    base.position.y = -0.17; // top 2 cm under the floor: closer z-fights at overview distance
+    base.receiveShadow = true;
+    this.scene.add(base);
 
     // Plan shapes, extruded straight up
     const extrude = (shapes: Shape[], height: number) => {
@@ -280,7 +287,7 @@ export class LibraryScene {
       });
     }
     for (const col of this.columns.values()) col.front.copy(this.frontOf(col));
-    this.buildTables();
+    floorMat.aoMap = this.contactShadows(w, d, this.buildTables());
 
     this.buildCases(aniso);
     this.buildBooks(aniso);
@@ -317,6 +324,7 @@ export class LibraryScene {
 
   private buildCases(aniso: number) {
     const wood: BufferGeometry[] = [];
+    const backs: BufferGeometry[] = []; // centre panels, in shade behind the books
     const accent: BufferGeometry[] = []; // grey-blue tops and end-panel stripes of the round cases
     const tags: BufferGeometry[] = []; // orange label strips on the aisle shelves
     const box = (
@@ -342,7 +350,7 @@ export class LibraryScene {
       box(round ? accent : wood, W + 0.02, TOP, D + 0.02, 0, H - TOP / 2 + lift, 0, m);
       box(wood, W - 2 * BOARD, PLINTH, D - 0.05, 0, PLINTH / 2, 0, m);
       // centre panel: cases are double-sided
-      box(wood, W - 2 * BOARD, H - PLINTH - TOP, 0.012, 0, PLINTH + (H - PLINTH - TOP) / 2, 0, m);
+      box(backs, W - 2 * BOARD, H - PLINTH - TOP, 0.012, 0, PLINTH + (H - PLINTH - TOP) / 2, 0, m);
       for (let k = 0; k < n; k++) {
         const y = PLINTH + k * col.gap + BOARD / 2;
         box(wood, W - 2 * BOARD, BOARD, D - 0.01, 0, y, 0, m);
@@ -356,8 +364,10 @@ export class LibraryScene {
       }
     }
     const mat = (o: ConstructorParameters<typeof MeshStandardMaterial>[0]) => new MeshStandardMaterial(o);
+    const woodMap = woodTexture(aniso);
     for (const [parts, material] of [
-      [wood, mat({ map: woodTexture(aniso), roughness: 0.45, metalness: 0, envMapIntensity: 1 })],
+      [wood, mat({ map: woodMap, roughness: 0.45, metalness: 0, envMapIntensity: 1 })],
+      [backs, mat({ map: woodMap, color: "#8a7a68", roughness: 0.6, envMapIntensity: 0.5 })],
       [accent, mat({ color: ACCENT, roughness: 0.5 })],
       [tags, mat({ color: "#d9672a", roughness: 0.7 })],
     ] as const) {
@@ -385,23 +395,45 @@ export class LibraryScene {
         const maxH = col.gap - BOARD - 0.025;
         for (const side of [1, -1]) {
           const tall = rand() < 0.3; // some shelves hold folio volumes (Shas, Rambam)
+          const fill = rand() < 0.08 ? 0.15 + rand() * 0.2 : 0.55 + rand() * 0.42; // a few shelves stand almost empty
+          const end = -inner / 2 + inner * fill;
           let x = -inner / 2 + rand() * 0.03;
-          const fill = 0.55 + rand() * 0.42; // how full this shelf is
-          while (x < inner / 2 - 0.03 && x < -inner / 2 + inner * fill) {
-            const t = 0.02 + rand() * rand() * 0.05;
+          while (x < end) {
+            // A set (Shas, Mishnah Berurah...) is a run of identical volumes; otherwise a single sefer
+            const run = rand() < 0.55 ? 3 + Math.floor(rand() * 10) : 1;
+            const t = run > 1 ? 0.03 + rand() * 0.025 : 0.02 + rand() * rand() * 0.05;
             const h = Math.min(maxH, tall ? 0.29 + rand() * 0.06 : 0.2 + rand() * 0.07);
             const dd = Math.min(rowDepth, 0.15 + rand() * 0.1);
-            if (x + t > inner / 2) break;
-            tmp.position.set(x + t / 2, base + h / 2, side * (col.depth / 2 - 0.012 - dd / 2));
-            tmp.rotation.set(0, 0, 0);
+            const set = rand() < 0.9 ? SEFORIM : BRIGHT;
+            const color = set[Math.floor(rand() * set.length)]!.clone();
+            color.offsetHSL((rand() - 0.5) * 0.02, (rand() - 0.5) * 0.1, (rand() - 0.75) * 0.08);
+            for (let i = 0; i < run && x + t < Math.min(end, inner / 2); i++) {
+              tmp.position.set(x + t / 2, base + h / 2, side * (col.depth / 2 - 0.012 - dd / 2));
+              tmp.rotation.set(0, 0, 0);
+              tmp.scale.set(t, h, dd);
+              tmp.updateMatrix();
+              matrices.push(new Matrix4().multiplyMatrices(m, tmp.matrix));
+              colors.push(run > 1 ? color.clone().offsetHSL(0, 0, (rand() - 0.5) * 0.015) : color);
+              x += t + 0.0012;
+            }
+            if (rand() < 0.05) x += 0.02 + rand() * 0.08; // a gap where books were taken out
+          }
+          // The last book leans into the free space when there is room for it
+          if (x < inner / 2 - 0.12 && rand() < 0.45) {
+            const t = 0.025 + rand() * 0.02;
+            const h = Math.min(maxH, 0.21 + rand() * 0.06);
+            const dd = Math.min(rowDepth, 0.17 + rand() * 0.06);
+            const lean = 0.22 + rand() * 0.12;
+            tmp.position.set(
+              x + (h / 2) * Math.sin(lean) + t / 2,
+              base + (h / 2) * Math.cos(lean),
+              side * (col.depth / 2 - 0.012 - dd / 2),
+            );
+            tmp.rotation.set(0, 0, lean); // top rests against its neighbour
             tmp.scale.set(t, h, dd);
             tmp.updateMatrix();
             matrices.push(new Matrix4().multiplyMatrices(m, tmp.matrix));
-            const set = rand() < 0.9 ? SEFORIM : BRIGHT;
-            const c = set[Math.floor(rand() * set.length)]!.clone();
-            c.offsetHSL((rand() - 0.5) * 0.02, (rand() - 0.5) * 0.1, (rand() - 0.75) * 0.08);
-            colors.push(c);
-            x += t + (rand() < 0.05 ? 0.02 + rand() * 0.08 : 0.0012);
+            colors.push(SEFORIM[Math.floor(rand() * SEFORIM.length)]!.clone());
           }
         }
       }
@@ -423,7 +455,7 @@ export class LibraryScene {
   }
 
   /** A round table with black office chairs in the middle of each round reading area. */
-  private buildTables() {
+  private buildTables(): Vector3[] {
     const top: BufferGeometry[] = [];
     const black: BufferGeometry[] = [];
     // Each letter (d1 to d12) is a half ring; two half rings facing each other make one reading circle
@@ -442,9 +474,11 @@ export class LibraryScene {
         twin.cols.push(...cols);
       } else circles.push({ center, cols: [...cols] });
     }
+    const placed: Vector3[] = [];
     for (const { center: c, cols } of circles) {
       const room = Math.min(...cols.map((col) => c.distanceTo(col.center) - col.depth / 2));
       if (room < 1.5) continue; // no space for table and chairs
+      placed.push(c);
       const R = 0.62;
       const at = (g: BufferGeometry, x: number, y: number, z: number) => g.translate(c.x + x, y, c.z + z);
       top.push(at(new CylinderGeometry(R, R, 0.04, 48), 0, 0.74, 0));
@@ -463,7 +497,7 @@ export class LibraryScene {
         place(new CylinderGeometry(0.28, 0.28, 0.03, 5).translate(0, 0.04, 0)); // five-star base
       }
     }
-    if (!top.length) return;
+    if (!top.length) return placed;
     for (const [parts, material] of [
       [top, new MeshStandardMaterial({ color: "#5f6b7c", roughness: 0.45 })],
       [black, new MeshStandardMaterial({ color: "#16171a", roughness: 0.7 })],
@@ -473,6 +507,43 @@ export class LibraryScene {
       mesh.castShadow = mesh.receiveShadow = true;
       this.scene.add(mesh);
     }
+    return placed;
+  }
+
+  /** Soft dark footprints under cases and tables, baked once into the floor's ambient occlusion. */
+  private contactShadows(w: number, d: number, tables: Vector3[]): CanvasTexture {
+    const ppm = 24; // pixels per metre
+    const c = document.createElement("canvas");
+    c.width = Math.ceil(w * ppm);
+    c.height = Math.ceil(d * ppm);
+    const ctx = c.getContext("2d")!;
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, c.width, c.height);
+    // Blur via the shadow of shapes drawn off canvas: works in every browser, unlike ctx.filter
+    const off = c.width + 100;
+    ctx.shadowOffsetX = off;
+    ctx.shadowBlur = 10;
+    ctx.shadowColor = "rgba(0,0,0,.7)";
+    for (const col of this.columns.values()) {
+      ctx.save();
+      ctx.translate((col.center.x + w / 2) * ppm - off, (col.center.z + d / 2) * ppm);
+      ctx.rotate(-col.angle);
+      ctx.fillRect(
+        (-col.width / 2 - 0.08) * ppm,
+        (-col.depth / 2 - 0.08) * ppm,
+        (col.width + 0.16) * ppm,
+        (col.depth + 0.16) * ppm,
+      );
+      ctx.restore();
+    }
+    ctx.shadowColor = "rgba(0,0,0,.35)";
+    ctx.shadowBlur = 18;
+    for (const t of tables) {
+      ctx.beginPath();
+      ctx.arc((t.x + w / 2) * ppm - off, (t.z + d / 2) * ppm, 1.15 * ppm, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    return new CanvasTexture(c); // linear data, not colour
   }
 
   private buildHitBoxes() {
@@ -510,7 +581,7 @@ export class LibraryScene {
     sun.shadow.bias = -0.0004;
     sun.shadow.normalBias = 0.02;
     sun.shadow.radius = 3;
-    this.scene.add(sun, sun.target);
+    this.scene.add(sun, sun.target, this.spot, this.spot.target);
   }
 
   // ---------------------------------------------------------------- camera
@@ -536,9 +607,10 @@ export class LibraryScene {
 
     for (const h of hits) {
       const col = this.columns.get(h.col);
-      if (col) this.addShelfGlow(col, Math.min(Math.max(h.shelf, 1), col.shelves));
+      if (col) this.addShelfGlow(col, Math.min(Math.max(h.shelf, 1), col.shelves), h === hits[0]);
     }
     for (const col of cols) this.addBeacon(col);
+    this.focusedAt = this.timer.getElapsed();
     this.addLabel(cols[0]!, label);
 
     const animate = !prefersReducedMotion();
@@ -611,9 +683,10 @@ export class LibraryScene {
   clearFocus() {
     this.highlight.traverse((o) => {
       if (o instanceof CSS2DObject) o.element.remove();
-      if (o instanceof Mesh || o instanceof LineSegments) o.geometry.dispose();
+      if (o instanceof Mesh) o.geometry.dispose();
     });
     this.highlight.clear();
+    this.spot.intensity = 0;
     this.pulse = [];
     this.rings = [];
     this.needsRender = true;
@@ -635,45 +708,40 @@ export class LibraryScene {
 
   // ---------------------------------------------------------------- highlight
 
-  private addShelfGlow(col: Column, shelf: number) {
+  private addShelfGlow(col: Column, shelf: number, lit: boolean) {
     const m = this.placement(col);
     const y = PLINTH + (col.shelves - shelf) * col.gap + BOARD;
-    const sideZ =
-      (col.depth / 4) * (col.front.dot(new Vector3(Math.sin(col.angle), 0, Math.cos(col.angle))) > 0 ? 1 : -1);
-    const geo = new BoxGeometry(col.width - 0.02, col.gap - BOARD + 0.004, col.depth / 2 + 0.02);
-    geo.translate(0, y + (col.gap - BOARD) / 2, sideZ);
-    geo.applyMatrix4(m);
-    const mat = new MeshBasicMaterial({
-      color: GOLD,
-      transparent: true,
-      opacity: 0.3,
-      blending: AdditiveBlending,
-      depthWrite: false,
-    });
-    this.highlight.add(new Mesh(geo, mat));
-    this.pulse.push({ mat, base: 0.3 });
+    const h = col.gap - BOARD;
+    const sign = col.front.dot(new Vector3(Math.sin(col.angle), 0, Math.cos(col.angle))) > 0 ? 1 : -1;
+    const inner = col.width - 2 * BOARD;
 
-    // Gold light strips along the shelf's front edge, above and below the books
+    // Warm light on the back of the niche: the books stay dark and crisp in front of it
+    const back = new PlaneGeometry(inner, h - 0.004);
+    if (sign < 0) back.rotateY(Math.PI); // face the aisle
+    back.translate(0, y + h / 2, sign * 0.008).applyMatrix4(m);
+    const backMat = new MeshBasicMaterial({ color: GOLD, transparent: true, opacity: 0.85, depthWrite: false });
+    this.highlight.add(new Mesh(back, backMat));
+    this.pulse.push({ mat: backMat, base: 0.85 });
+
+    // Gold frame around the opening: two lit strips and two side posts
     const stripMat = new MeshBasicMaterial({ color: GOLD });
-    const frontZ = sideZ * 2 + Math.sign(sideZ) * 0.012;
-    for (const sy of [y - BOARD / 2, y + col.gap - BOARD - 0.004]) {
-      const strip = new BoxGeometry(col.width - 2 * BOARD, 0.014, 0.012).translate(0, sy, frontZ).applyMatrix4(m);
-      this.highlight.add(new Mesh(strip, stripMat));
-    }
-    const edges = new LineSegments(
-      new EdgesGeometry(geo),
-      new LineBasicMaterial({ color: GOLD, transparent: true, opacity: 0.95 }),
-    );
-    this.highlight.add(edges);
+    const frontZ = sign * (col.depth / 2 + 0.008);
+    const parts = [
+      new BoxGeometry(inner, 0.014, 0.012).translate(0, y - BOARD / 2, frontZ),
+      new BoxGeometry(inner, 0.014, 0.012).translate(0, y + h - 0.004, frontZ),
+      new BoxGeometry(0.012, h, 0.012).translate(-inner / 2, y + h / 2, frontZ),
+      new BoxGeometry(0.012, h, 0.012).translate(inner / 2, y + h / 2, frontZ),
+    ];
+    for (const g of parts) this.highlight.add(new Mesh(g.applyMatrix4(m), stripMat));
 
-    const spot = new SpotLight("#ffd9a0", 14, 4.5, Math.PI / 7, 0.6, 1.2);
+    if (!lit) return;
     const target = this.shelfCenter(col, shelf);
-    spot.position
+    this.spot.position
       .copy(target)
       .addScaledVector(col.front, 1.6)
       .add(new Vector3(0, 0.9, 0));
-    spot.target.position.copy(target);
-    this.highlight.add(spot, spot.target);
+    this.spot.target.position.copy(target);
+    this.spot.intensity = 14;
   }
 
   private addBeacon(col: Column) {
@@ -682,23 +750,27 @@ export class LibraryScene {
     grad.height = 128;
     const g = grad.getContext("2d")!;
     const lg = g.createLinearGradient(0, 0, 0, 128);
-    lg.addColorStop(0, "#000"); // alphaMap reads the green channel, not alpha
-    lg.addColorStop(1, "#fff");
+    lg.addColorStop(0, "#000"); // alphaMap reads the green channel, not alpha. Top of the beam:
+    lg.addColorStop(0.8, "#fff");
+    lg.addColorStop(1, "#333"); // soft landing on the case
     g.fillStyle = lg;
     g.fillRect(0, 0, 2, 128);
     const beamMat = new MeshBasicMaterial({
       color: GOLD,
       alphaMap: new CanvasTexture(grad),
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.4,
       blending: AdditiveBlending,
       depthWrite: false,
       side: DoubleSide,
     });
-    const beam = new Mesh(new CylinderGeometry(0.16, 0.16, 6, 24, 1, true), beamMat);
-    beam.position.set(col.center.x, col.height + 3, col.center.z);
+    const beam = new Mesh(new CylinderGeometry(0.34, 0.12, 5, 24, 1, true), beamMat);
+    beam.position
+      .copy(col.center)
+      .addScaledVector(col.front, col.depth / 4)
+      .setY(col.height + 2.5);
     this.highlight.add(beam);
-    this.pulse.push({ mat: beamMat, base: 0.5 });
+    this.pulse.push({ mat: beamMat, base: 0.4 });
 
     const ring = new Mesh(
       new RingGeometry(0.85, 1, 64),
@@ -772,17 +844,26 @@ export class LibraryScene {
     this.timer.update();
     const dt = this.timer.getDelta();
     const moved = this.controls.update(dt);
-    const animating = this.pulse.length > 0 && !prefersReducedMotion();
-    if (animating) {
-      const t = this.timer.getElapsed();
-      for (const p of this.pulse) p.mat.opacity = p.base * (0.75 + 0.25 * Math.sin(t * 3));
+    const t = this.timer.getElapsed();
+    // Pulse for a few seconds after arriving, then hold still so rendering can stop
+    const settling = this.pulse.length > 0 && t - this.focusedAt < PULSE_SECONDS && !prefersReducedMotion();
+    if (settling) {
+      for (const p of this.pulse) p.mat.opacity = p.base * (0.8 + 0.2 * Math.sin((t - this.focusedAt) * 3));
       for (const ring of this.rings) {
-        const k = (t * 0.6) % 1;
+        const k = ((t - this.focusedAt) * 0.6) % 1;
         const s = ring.userData.base * (0.6 + k * 1.2);
         ring.scale.set(s, s, s);
         (ring.material as MeshBasicMaterial).opacity = 0.7 * (1 - k);
       }
+    } else if (this.pulse.length && this.pulse[0]!.mat.opacity !== this.pulse[0]!.base) {
+      for (const p of this.pulse) p.mat.opacity = p.base;
+      for (const ring of this.rings) {
+        ring.scale.setScalar(ring.userData.base);
+        (ring.material as MeshBasicMaterial).opacity = 0.35;
+      }
+      this.needsRender = true;
     }
+    const animating = settling;
     if (moved || animating || this.needsRender) {
       this.renderer.render(this.scene, this.camera);
       this.labels.render(this.scene, this.camera);
