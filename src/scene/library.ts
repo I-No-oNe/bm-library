@@ -180,6 +180,7 @@ export class LibraryScene {
   private entrance: { at: Vector3; dir: Vector3 } | null = null;
   private obstacles: { c: Vector3; hx: number; hz: number }[] = [];
   private tableSpots: Vector3[] = [];
+  private floorMesh!: Mesh;
   private closed: { x: number; z: number }[][] = []; // closed areas' outlines, off the walking route
   private walk: { blocked: Uint8Array; cols: number; rows: number } | null = null;
   private routeMat = new MeshBasicMaterial({ color: "#ffb84a", toneMapped: false, transparent: true, opacity: 0.9 });
@@ -217,8 +218,13 @@ export class LibraryScene {
     pmrem.dispose();
 
     this.controls = new CameraControls(this.camera, this.renderer.domElement);
+    // Pinch zooms towards the fingers and keeps going past the closest distance instead of stopping dead.
+    // The mouse wheel is handled in bindPicking: it zooms onto the exact surface under the cursor.
     this.controls.dollyToCursor = true;
-    this.controls.minDistance = 0.8;
+    this.controls.mouseButtons.wheel = CameraControls.ACTION.NONE;
+    this.controls.infinityDolly = true;
+    this.controls.dollySpeed = 0.6;
+    this.controls.minDistance = 0.6;
     this.controls.maxDistance = 95;
     this.controls.maxPolarAngle = Math.PI * 0.46;
     this.controls.smoothTime = 0.55;
@@ -226,7 +232,11 @@ export class LibraryScene {
 
     this.build(plan, shelvesFor, coarse);
     this.scene.add(this.highlight);
-    this.controls.setBoundary(this.floorBox.clone().expandByScalar(2));
+    // The orbit point stays above the floor (zooming at the floor dragged it under), the camera too
+    const bounds = this.floorBox.clone().expandByScalar(2);
+    bounds.min.y = 0;
+    this.controls.setBoundary(bounds);
+    this.controls.colliderMeshes = [this.floorMesh];
 
     new ResizeObserver(() => this.resize()).observe(container);
     this.resize();
@@ -249,7 +259,7 @@ export class LibraryScene {
     const planks = plankTexture(aniso);
     planks.repeat.set(w / 2.4, d / 2.4);
     const floorMat = new MeshStandardMaterial({ map: planks, roughness: 0.5, metalness: 0, envMapIntensity: 0.7 });
-    const floor = new Mesh(new PlaneGeometry(w, d), floorMat);
+    const floor = (this.floorMesh = new Mesh(new PlaneGeometry(w, d), floorMat));
     floor.rotation.x = -Math.PI / 2;
     floor.receiveShadow = true;
     this.scene.add(floor);
@@ -1293,6 +1303,35 @@ export class LibraryScene {
       const col = hit?.instanceId != null ? (this.hitOrder[hit.instanceId] ?? null) : null;
       this.onColumnClick?.(col, { x: e.clientX - r.left, y: e.clientY - r.top });
     });
+
+    // Wheel zoom: scale camera and orbit point about the surface point under the cursor, so that point
+    // stays exactly under the cursor however deep it is
+    const pos = new Vector3();
+    const tgt = new Vector3();
+    el.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        const r = el.getBoundingClientRect();
+        ray.setFromCamera(
+          new Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1),
+          this.camera,
+        );
+        const hit = ray.intersectObjects([this.hitMesh, this.floorMesh])[0];
+        if (!hit) return;
+        const p = hit.point;
+        const f = Math.exp(e.deltaY * (e.deltaMode === 1 ? 0.06 : 0.0016));
+        this.controls.getPosition(pos, true).sub(p).multiplyScalar(f).add(p);
+        this.controls.getTarget(tgt, true).sub(p).multiplyScalar(f).add(p);
+        if (f < 1 && pos.distanceTo(p) < 0.5) return; // close enough to the surface
+        if (pos.y < 0.2 || pos.distanceTo(tgt) > this.controls.maxDistance) return;
+        if (pos.distanceTo(tgt) < 0.4) tgt.sub(pos).setLength(0.4).add(pos); // keep an orbit radius
+        this.flyToken++; // a wheel turn takes over from any flight in progress
+        this.controls.smoothTime = 0.2;
+        void this.controls.setLookAt(pos.x, pos.y, pos.z, tgt.x, tgt.y, tgt.z, true);
+      },
+      { passive: false },
+    );
   }
 
   private resize() {
