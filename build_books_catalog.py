@@ -17,7 +17,7 @@ OUTPUT_JSON = Path("books_catalog.json")
 
 # Keep every non-empty Excel column under "raw" (for future use).
 # Set to False to make the file about half the size; no page reads "raw" today.
-INCLUDE_RAW = True
+INCLUDE_RAW = False
 
 # Dewey code: 3 digits (100-999), optionally followed by decimals.
 DEWEY_RE = re.compile(r"^([1-9]\d{2})(?:\.(\d{1,3}))?")
