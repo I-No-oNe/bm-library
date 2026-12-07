@@ -51,7 +51,7 @@ import { CSS2DObject, CSS2DRenderer } from "three/addons/renderers/CSS2DRenderer
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import type { Plan } from "./plan";
-import { feltTexture, rng, spineTexture, stoneTexture, woodTexture } from "./textures";
+import { plankTexture, rng, spineTexture, woodTexture } from "./textures";
 
 CameraControls.install({
   THREE: { Vector2, Vector3, Vector4, Quaternion, Matrix4, Spherical, Box3, Sphere, Raycaster },
@@ -64,9 +64,11 @@ const BOARD = 0.022;
 const TOP = 0.03;
 const WALL_H = 1.15; // closed areas are cut at this height, like an architectural model
 const GOLD = new Color("#f2c46b");
+const ROUND = /^[d-g]\d/; // the round reading areas
+const ACCENT = "#7b8697"; // grey-blue counter tops and trim, as in the library
 const BASE_FOV = 42;
 
-// Seforim: mostly dark leather and cloth with gilt spines, plus a share of brighter modern bindings.
+// Seforim: mostly dark leather and cloth with gilt spines, plus a few brighter modern bindings.
 const SEFORIM = [
   "#1a1414",
   "#221a16",
@@ -159,7 +161,7 @@ export class LibraryScene {
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, coarse ? 1.75 : 2));
     this.renderer.outputColorSpace = SRGBColorSpace;
     this.renderer.toneMapping = ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = 0.95;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = false; // the room never moves: draw shadows once
@@ -174,7 +176,7 @@ export class LibraryScene {
     this.scene.fog = new Fog(bg, 45, 110);
     const pmrem = new PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environmentIntensity = 0.55;
+    this.scene.environmentIntensity = 0.7;
     pmrem.dispose();
 
     this.controls = new CameraControls(this.camera, this.renderer.domElement);
@@ -207,11 +209,11 @@ export class LibraryScene {
     this.floorBox.set(new Vector3(-w / 2, 0, -d / 2), new Vector3(w / 2, 2.2, d / 2));
 
     // Floor
-    const stone = stoneTexture(aniso);
-    stone.repeat.set(w / 2.4, d / 2.4);
+    const planks = plankTexture(aniso);
+    planks.repeat.set(w / 2.4, d / 2.4);
     const floor = new Mesh(
       new PlaneGeometry(w, d),
-      new MeshStandardMaterial({ map: stone, roughness: 0.42, metalness: 0, envMapIntensity: 0.8 }),
+      new MeshStandardMaterial({ map: planks, roughness: 0.5, metalness: 0, envMapIntensity: 0.7 }),
     );
     floor.rotation.x = -Math.PI / 2;
     floor.receiveShadow = true;
@@ -231,8 +233,6 @@ export class LibraryScene {
       g.translate((-plan.width / 2) * S, 0, (-plan.height / 2) * S);
       return g;
     };
-    const felt = feltTexture(aniso);
-    felt.repeat.set(0.5, 0.5);
     const add = (g: BufferGeometry | null, mat: Material | Material[], shadows = true) => {
       if (!g) return;
       const m = new Mesh(g, mat);
@@ -240,15 +240,15 @@ export class LibraryScene {
       m.receiveShadow = true;
       this.scene.add(m);
     };
-    add(extrude(plan.rugs, 0.012), new MeshStandardMaterial({ color: "#5a1f24", map: felt, roughness: 1 }), false);
-    add(extrude(plan.plinths, 0.05), new MeshStandardMaterial({ color: "#2b211b", roughness: 0.7 }));
+    add(extrude(plan.plinths, 0.05), new MeshStandardMaterial({ color: "#9aa0a8", roughness: 0.6 }));
     add(extrude(plan.blocks, WALL_H), [
-      new MeshStandardMaterial({ color: "#23262d", roughness: 0.9 }), // cut top
-      new MeshStandardMaterial({ color: "#e6d8bd", roughness: 0.9 }), // Jerusalem stone sides
+      new MeshStandardMaterial({ color: "#2a2d33", roughness: 0.9 }), // cut top
+      new MeshStandardMaterial({ color: "#ece8e0", roughness: 0.85 }), // white plaster sides
     ]);
+    this.buildTables(plan.rugs.map((shape) => shape.getPoints(16).map((p) => toWorld(p.x, p.y))));
 
     // Outer walls, cut at the same height
-    const wallMat = new MeshStandardMaterial({ color: "#e6d8bd", roughness: 0.9 });
+    const wallMat = new MeshStandardMaterial({ color: "#ece8e0", roughness: 0.85 });
     const T = 0.24;
     for (const [sx, sz, px, pz] of [
       [w + 2 * T, T, 0, -d / 2 - T / 2],
@@ -263,7 +263,6 @@ export class LibraryScene {
     }
 
     // Columns. The round reading areas (D–G) get one common height, whatever their shelf count.
-    const ROUND = /^[d-g]\d/;
     const roundMax = Math.max(1, ...plan.columns.filter((c) => ROUND.test(c.id)).map((c) => shelvesFor(c.id)));
     for (const { id, rect } of plan.columns) {
       const shelves = Math.max(1, shelvesFor(id));
@@ -316,29 +315,56 @@ export class LibraryScene {
   }
 
   private buildCases(aniso: number) {
-    const parts: BufferGeometry[] = [];
-    const box = (sx: number, sy: number, sz: number, x: number, y: number, z: number, m: Matrix4) =>
-      parts.push(new BoxGeometry(sx, sy, sz).translate(x, y, z).applyMatrix4(m));
+    const wood: BufferGeometry[] = [];
+    const accent: BufferGeometry[] = []; // grey-blue tops and end-panel stripes of the round cases
+    const tags: BufferGeometry[] = []; // orange label strips on the aisle shelves
+    const box = (
+      to: BufferGeometry[],
+      sx: number,
+      sy: number,
+      sz: number,
+      x: number,
+      y: number,
+      z: number,
+      m: Matrix4,
+    ) => to.push(new BoxGeometry(sx, sy, sz).translate(x, y, z).applyMatrix4(m));
 
     for (const col of this.columns.values()) {
       const m = this.placement(col);
       const { width: W, depth: D, height: H, shelves: n } = col;
-      box(BOARD, H, D, -W / 2 + BOARD / 2, H / 2, 0, m);
-      box(BOARD, H, D, W / 2 - BOARD / 2, H / 2, 0, m);
-      box(W + 0.02, TOP, D + 0.02, 0, H - TOP / 2, 0, m);
-      box(W - 2 * BOARD, PLINTH, D - 0.05, 0, PLINTH / 2, 0, m);
+      const round = ROUND.test(col.id);
+      box(wood, BOARD, H, D, -W / 2 + BOARD / 2, H / 2, 0, m);
+      box(wood, BOARD, H, D, W / 2 - BOARD / 2, H / 2, 0, m);
+      box(round ? accent : wood, W + 0.02, TOP, D + 0.02, 0, H - TOP / 2, 0, m);
+      box(wood, W - 2 * BOARD, PLINTH, D - 0.05, 0, PLINTH / 2, 0, m);
       // centre panel: cases are double-sided
-      box(W - 2 * BOARD, H - PLINTH - TOP, 0.012, 0, PLINTH + (H - PLINTH - TOP) / 2, 0, m);
-      for (let k = 0; k < n; k++) box(W - 2 * BOARD, BOARD, D - 0.01, 0, PLINTH + k * col.gap + BOARD / 2, 0, m);
+      box(wood, W - 2 * BOARD, H - PLINTH - TOP, 0.012, 0, PLINTH + (H - PLINTH - TOP) / 2, 0, m);
+      for (let k = 0; k < n; k++) {
+        const y = PLINTH + k * col.gap + BOARD / 2;
+        box(wood, W - 2 * BOARD, BOARD, D - 0.01, 0, y, 0, m);
+        if (!round && k > 0)
+          for (const z of [-1, 1]) box(tags, W - 2 * BOARD, 0.011, 0.003, 0, y, z * (D / 2 - 0.002), m);
+      }
+      if (round) {
+        for (let i = 1; i <= 4; i++) {
+          const y = (H * i) / 5;
+          for (const x of [-1, 1]) box(accent, 0.004, 0.022, D * 0.86, x * (W / 2 + 0.002), y, 0, m);
+        }
+      }
     }
-    const wood = woodTexture(aniso);
-    const mesh = new Mesh(
-      mergeGeometries(parts),
-      new MeshStandardMaterial({ map: wood, roughness: 0.4, metalness: 0, envMapIntensity: 1 }),
-    );
-    parts.forEach((p) => p.dispose());
-    mesh.castShadow = mesh.receiveShadow = true;
-    this.scene.add(mesh);
+    const mat = (o: ConstructorParameters<typeof MeshStandardMaterial>[0]) => new MeshStandardMaterial(o);
+    for (const [parts, material] of [
+      [wood, mat({ map: woodTexture(aniso), roughness: 0.45, metalness: 0, envMapIntensity: 1 })],
+      [accent, mat({ color: ACCENT, roughness: 0.5 })],
+      [tags, mat({ color: "#d9672a", roughness: 0.7 })],
+    ] as const) {
+      if (!parts.length) continue;
+      const mesh = new Mesh(mergeGeometries(parts), material);
+      parts.forEach((p) => p.dispose());
+      mesh.castShadow = parts !== tags;
+      mesh.receiveShadow = true;
+      this.scene.add(mesh);
+    }
   }
 
   private buildBooks(aniso: number) {
@@ -357,7 +383,7 @@ export class LibraryScene {
         for (const side of [1, -1]) {
           const tall = rand() < 0.3; // some shelves hold folio volumes (Shas, Rambam)
           let x = -inner / 2 + rand() * 0.03;
-          const fill = 0.82 + rand() * 0.17; // how full this shelf is
+          const fill = 0.55 + rand() * 0.42; // how full this shelf is
           while (x < inner / 2 - 0.03 && x < -inner / 2 + inner * fill) {
             const t = 0.02 + rand() * rand() * 0.05;
             const h = Math.min(maxH, tall ? 0.29 + rand() * 0.06 : 0.2 + rand() * 0.07);
@@ -368,11 +394,11 @@ export class LibraryScene {
             tmp.scale.set(t, h, dd);
             tmp.updateMatrix();
             matrices.push(new Matrix4().multiplyMatrices(m, tmp.matrix));
-            const set = rand() < 0.72 ? SEFORIM : BRIGHT;
+            const set = rand() < 0.9 ? SEFORIM : BRIGHT;
             const c = set[Math.floor(rand() * set.length)]!.clone();
-            c.offsetHSL((rand() - 0.5) * 0.02, (rand() - 0.5) * 0.1, (rand() - 0.5) * 0.08);
+            c.offsetHSL((rand() - 0.5) * 0.02, (rand() - 0.5) * 0.1, (rand() - 0.75) * 0.08);
             colors.push(c);
-            x += t + (rand() < 0.04 ? 0.01 + rand() * 0.03 : 0.0012);
+            x += t + (rand() < 0.05 ? 0.02 + rand() * 0.08 : 0.0012);
           }
         }
       }
@@ -391,6 +417,45 @@ export class LibraryScene {
     books.receiveShadow = true;
     books.computeBoundingSphere();
     this.scene.add(books);
+  }
+
+  /** A round table with black office chairs in the middle of each round reading area. */
+  private buildTables(areas: Vector3[][]) {
+    const top: BufferGeometry[] = [];
+    const black: BufferGeometry[] = [];
+    for (const pts of areas) {
+      const box = new Box3().setFromPoints(pts);
+      const size = box.getSize(new Vector3());
+      if (Math.min(size.x, size.z) < 2.6) continue;
+      const c = box.getCenter(new Vector3()).setY(0);
+      const R = 0.62;
+      const at = (g: BufferGeometry, x: number, y: number, z: number) => g.translate(c.x + x, y, c.z + z);
+      top.push(at(new CylinderGeometry(R, R, 0.04, 48), 0, 0.74, 0));
+      top.push(at(new CylinderGeometry(0.06, 0.08, 0.7, 16), 0, 0.37, 0));
+      top.push(at(new CylinderGeometry(0.3, 0.3, 0.03, 32), 0, 0.015, 0));
+      const n = 5;
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * Math.PI * 2 + 0.3;
+        const r = R + 0.32;
+        const rot = new Matrix4().makeRotationY(-a + Math.PI / 2);
+        const place = (g: BufferGeometry) =>
+          black.push(g.applyMatrix4(rot).translate(c.x + Math.cos(a) * r, 0, c.z + Math.sin(a) * r));
+        place(new BoxGeometry(0.48, 0.08, 0.46).translate(0, 0.48, 0)); // seat
+        place(new BoxGeometry(0.46, 0.5, 0.06).translate(0, 0.8, 0.22)); // back, away from the table
+        place(new CylinderGeometry(0.03, 0.03, 0.42, 8).translate(0, 0.23, 0));
+        place(new CylinderGeometry(0.28, 0.28, 0.03, 5).translate(0, 0.04, 0)); // five-star base
+      }
+    }
+    if (!top.length) return;
+    for (const [parts, material] of [
+      [top, new MeshStandardMaterial({ color: "#5f6b7c", roughness: 0.45 })],
+      [black, new MeshStandardMaterial({ color: "#16171a", roughness: 0.7 })],
+    ] as const) {
+      const mesh = new Mesh(mergeGeometries(parts), material);
+      parts.forEach((p) => p.dispose());
+      mesh.castShadow = mesh.receiveShadow = true;
+      this.scene.add(mesh);
+    }
   }
 
   private buildHitBoxes() {
@@ -413,8 +478,8 @@ export class LibraryScene {
   }
 
   private buildLights(w: number, d: number, coarse: boolean) {
-    this.scene.add(new HemisphereLight("#fff1dc", "#3a2a1c", 0.75));
-    const sun = new DirectionalLight("#ffe2b8", 2.4);
+    this.scene.add(new HemisphereLight("#fff6ea", "#7a6048", 0.85));
+    const sun = new DirectionalLight("#ffecd2", 2.0);
     sun.position.set(-w * 0.6, 26, -d * 0.25);
     sun.castShadow = true;
     const size = coarse ? 1024 : 2048;

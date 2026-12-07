@@ -192,6 +192,7 @@ function closeDetail(viaHistory = true) {
   listView.hidden = false;
   document.title = "קטלוג הספרייה";
   scene?.clearFocus();
+  scene?.overview();
   if (viaHistory && history.state?.book) history.back();
   else syncUrl();
 }
@@ -305,11 +306,6 @@ function toast(text: string) {
 // ------------------------------------------------------------------ 3D + shelves
 
 const sheet = initSheet($("panel"), $("grabber"), (right, bottom) => scene?.setInsets(right, bottom));
-
-$("overviewBtn").addEventListener("click", () => {
-  colTip.hidden = true;
-  scene?.overview();
-});
 
 function showColumnTip(col: { id: string } | null, at: { x: number; y: number }) {
   if (!col) return void (colTip.hidden = true);

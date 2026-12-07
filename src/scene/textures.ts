@@ -54,69 +54,44 @@ function grain(
   }
 }
 
-/** Dark lacquered walnut, the classic beit midrash bookcase. */
+/** Light maple veneer, like the library's bookcases: pale, warm, fine straight grain. */
 export function woodTexture(anisotropy: number): Texture {
   const S = 1024;
   const [c, ctx] = canvas(S, S);
   const rand = rng(7);
   const g = ctx.createLinearGradient(0, 0, 0, S);
   for (let i = 0; i <= 8; i++)
-    g.addColorStop(i / 8, `hsl(${18 + rand() * 8}, ${42 + rand() * 12}%, ${19 + rand() * 7}%)`);
+    g.addColorStop(i / 8, `hsl(${32 + rand() * 5}, ${50 + rand() * 10}%, ${62 + rand() * 5}%)`);
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, S, S);
-  for (let i = 0; i < 30; i++) {
-    ctx.fillStyle = rand() < 0.6 ? `rgba(20,8,2,${0.08 + rand() * 0.14})` : `rgba(150,80,40,${0.05 + rand() * 0.08})`;
-    ctx.fillRect(0, rand() * S, S, 3 + rand() * 26);
+  for (let i = 0; i < 24; i++) {
+    ctx.fillStyle =
+      rand() < 0.5 ? `rgba(150,105,55,${0.03 + rand() * 0.05})` : `rgba(255,240,215,${0.04 + rand() * 0.06})`;
+    ctx.fillRect(0, rand() * S, S, 4 + rand() * 30);
   }
-  grain(ctx, 0, 0, S, S, rand, 360);
-  for (let i = 0; i < 3; i++) {
-    const kx = rand() * S,
-      ky = rand() * S;
-    for (let r = 24; r > 2; r -= 3) {
-      ctx.strokeStyle = `rgba(15,6,2,${0.14 + (24 - r) * 0.01})`;
-      ctx.beginPath();
-      ctx.ellipse(kx, ky, r * 2.4, r * 0.7, 0, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-  }
+  grain(ctx, 0, 0, S, S, rand, 220);
   return finish(c, anisotropy);
 }
 
-/** Jerusalem stone floor: 60 cm limestone slabs, each a slightly different cream, with fine pits. */
-export function stoneTexture(anisotropy: number): Texture {
+/** Oak-look plank floor: 20 cm x 1.2 m boards in staggered rows, each a slightly different tone. */
+export function plankTexture(anisotropy: number): Texture {
   const S = 1024;
   const [c, ctx] = canvas(S, S);
   const rand = rng(13);
-  const n = 4; // 4 x 4 slabs per tile (tile = 2.4 m)
-  const t = S / n;
-  for (let y = 0; y < n; y++) {
-    for (let x = 0; x < n; x++) {
-      ctx.fillStyle = `hsl(${34 + rand() * 6}, ${30 + rand() * 12}%, ${68 + rand() * 7}%)`;
-      ctx.fillRect(x * t, y * t, t, t);
-      for (let i = 0; i < 260; i++) {
-        ctx.fillStyle = `rgba(${rand() < 0.5 ? "120,95,60" : "255,250,235"},${rand() * 0.12})`;
-        ctx.beginPath();
-        ctx.arc(x * t + rand() * t, y * t + rand() * t, rand() * 2.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      const cloud = ctx.createRadialGradient(
-        x * t + rand() * t,
-        y * t + rand() * t,
-        0,
-        x * t + t / 2,
-        y * t + t / 2,
-        t,
-      );
-      cloud.addColorStop(0, "rgba(255,245,225,.18)");
-      cloud.addColorStop(1, "rgba(160,130,90,.12)");
-      ctx.fillStyle = cloud;
-      ctx.fillRect(x * t, y * t, t, t);
+  const rows = 12; // tile = 2.4 m, so 20 cm rows
+  const rh = S / rows;
+  const len = S / 2; // 1.2 m boards
+  for (let r = 0; r < rows; r++) {
+    const offset = rand() * len;
+    for (let x = -offset; x < S; x += len) {
+      ctx.fillStyle = `hsl(${27 + rand() * 6}, ${38 + rand() * 12}%, ${56 + rand() * 9}%)`;
+      ctx.fillRect(x, r * rh, len, rh);
+      grain(ctx, x, r * rh, len, rh, rand, 14);
+      ctx.fillStyle = "rgba(70,45,25,.35)";
+      ctx.fillRect(x, r * rh, 2, rh); // butt joint
     }
-  }
-  ctx.fillStyle = "rgba(110,90,65,.28)";
-  for (let i = 0; i <= n; i++) {
-    ctx.fillRect(i * t - 1.5, 0, 3, S);
-    ctx.fillRect(0, i * t - 1.5, S, 3);
+    ctx.fillStyle = "rgba(70,45,25,.3)";
+    ctx.fillRect(0, r * rh, S, 2);
   }
   return finish(c, anisotropy);
 }
@@ -140,19 +115,6 @@ export function spineTexture(anisotropy: number): Texture {
   ctx.fillStyle = "rgba(0,0,0,.22)";
   ctx.fillRect(0, 0, 64, 8);
   ctx.fillRect(0, 248, 64, 8);
-  return finish(c, anisotropy);
-}
-
-/** Felt-like noise for the reading-area rugs. */
-export function feltTexture(anisotropy: number): Texture {
-  const [c, ctx] = canvas(256, 256);
-  const rand = rng(5);
-  ctx.fillStyle = "#808080";
-  ctx.fillRect(0, 0, 256, 256);
-  for (let i = 0; i < 6000; i++) {
-    ctx.fillStyle = `rgba(${rand() < 0.5 ? "0,0,0" : "255,255,255"},${rand() * 0.08})`;
-    ctx.fillRect(rand() * 256, rand() * 256, 1, 1 + rand() * 2);
-  }
   return finish(c, anisotropy);
 }
 
