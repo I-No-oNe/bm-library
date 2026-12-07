@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { minAreaRect } from "./geometry";
+import { circleCenter, minAreaRect } from "./geometry";
 
 describe("minAreaRect", () => {
   it("keeps an axis-aligned shelf as is", () => {
@@ -35,5 +35,17 @@ describe("minAreaRect", () => {
     expect(r.width).toBeCloseTo(w);
     expect(r.depth).toBeCloseTo(d);
     expect(Math.abs(r.ux * ux + r.uy * uy)).toBeCloseTo(1);
+  });
+});
+
+describe("circleCenter", () => {
+  it("finds the centre of a half ring of shelves", () => {
+    const pts = Array.from({ length: 6 }, (_, i) => {
+      const a = (i / 5) * Math.PI; // half circle only, like one reading area
+      return { x: 668.5 + 160 * Math.cos(a), y: 1188.7 + 160 * Math.sin(a) };
+    });
+    const c = circleCenter(pts)!;
+    expect(c.x).toBeCloseTo(668.5);
+    expect(c.y).toBeCloseTo(1188.7);
   });
 });

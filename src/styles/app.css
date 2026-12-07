@@ -9,6 +9,7 @@ body {
 .scene {
   position: fixed;
   inset: 0;
+  isolation: isolate; /* keep CSS2D label z-indexes under the panels */
   opacity: 0;
   transition: opacity 1.2s var(--ease);
 }

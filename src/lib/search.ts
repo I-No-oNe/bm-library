@@ -28,7 +28,7 @@ function fieldScore(field: string, q: string, tokens: string[]): number {
   return 0;
 }
 
-export const isCodeQuery = (raw: string) => /^\d{1,3}(\.\d*)?$/.test(raw.trim());
+const isCodeQuery = (raw: string) => /^\d{1,3}(\.\d*)?$/.test(raw.trim());
 
 function codeScore(code: string, raw: string): number {
   if (!raw) return 0;

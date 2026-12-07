@@ -107,7 +107,7 @@ export function detailHtml(b: BookDetail): string {
     </div>`;
 }
 
-export const locLoadingHtml = () => `<div class="loc-card skeleton"><span></span><span></span></div>`;
+const locLoadingHtml = () => `<div class="loc-card skeleton"><span></span><span></span></div>`;
 
 export function locHtml(hits: ShelfHit[], missingVols: number[], shelvesFor: (col: string) => number): string {
   if (!hits.length) return `<p class="muted">המיקום של ספר זה עדיין לא מופה.</p>`;

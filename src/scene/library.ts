@@ -50,6 +50,7 @@ import CameraControls from "camera-controls";
 import { CSS2DObject, CSS2DRenderer } from "three/addons/renderers/CSS2DRenderer.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { circleCenter } from "./geometry";
 import type { Plan } from "./plan";
 import { plankTexture, rng, spineTexture, woodTexture } from "./textures";
 
@@ -101,7 +102,7 @@ const BRIGHT = [
   "#c9b48a",
 ].map((c) => new Color(c));
 
-export interface Column {
+interface Column {
   id: string;
   center: Vector3; // floor level
   width: number;
@@ -115,7 +116,7 @@ export interface Column {
   front: Vector3;
 }
 
-export interface FocusHit {
+interface FocusHit {
   col: string;
   shelf: number;
 }
@@ -245,7 +246,6 @@ export class LibraryScene {
       new MeshStandardMaterial({ color: "#2a2d33", roughness: 0.9 }), // cut top
       new MeshStandardMaterial({ color: "#ece8e0", roughness: 0.85 }), // white plaster sides
     ]);
-    this.buildTables(plan.rugs.map((shape) => shape.getPoints(16).map((p) => toWorld(p.x, p.y))));
 
     // Outer walls, cut at the same height
     const wallMat = new MeshStandardMaterial({ color: "#ece8e0", roughness: 0.85 });
@@ -280,6 +280,7 @@ export class LibraryScene {
       });
     }
     for (const col of this.columns.values()) col.front.copy(this.frontOf(col));
+    this.buildTables();
 
     this.buildCases(aniso);
     this.buildBooks(aniso);
@@ -329,21 +330,23 @@ export class LibraryScene {
       m: Matrix4,
     ) => to.push(new BoxGeometry(sx, sy, sz).translate(x, y, z).applyMatrix4(m));
 
+    let stagger = 0;
     for (const col of this.columns.values()) {
       const m = this.placement(col);
       const { width: W, depth: D, height: H, shelves: n } = col;
       const round = ROUND.test(col.id);
       box(wood, BOARD, H, D, -W / 2 + BOARD / 2, H / 2, 0, m);
       box(wood, BOARD, H, D, W / 2 - BOARD / 2, H / 2, 0, m);
-      box(round ? accent : wood, W + 0.02, TOP, D + 0.02, 0, H - TOP / 2, 0, m);
+      // Neighbouring round tops overlap at the corners: stagger them by a hair so they don't flicker
+      const lift = round ? (stagger++ % 4) * 0.0015 : 0;
+      box(round ? accent : wood, W + 0.02, TOP, D + 0.02, 0, H - TOP / 2 + lift, 0, m);
       box(wood, W - 2 * BOARD, PLINTH, D - 0.05, 0, PLINTH / 2, 0, m);
       // centre panel: cases are double-sided
       box(wood, W - 2 * BOARD, H - PLINTH - TOP, 0.012, 0, PLINTH + (H - PLINTH - TOP) / 2, 0, m);
       for (let k = 0; k < n; k++) {
         const y = PLINTH + k * col.gap + BOARD / 2;
         box(wood, W - 2 * BOARD, BOARD, D - 0.01, 0, y, 0, m);
-        if (!round && k > 0)
-          for (const z of [-1, 1]) box(tags, W - 2 * BOARD, 0.011, 0.003, 0, y, z * (D / 2 - 0.002), m);
+        if (!round) for (const z of [-1, 1]) box(tags, W - 2 * BOARD, 0.011, 0.003, 0, y, z * (D / 2 - 0.002), m);
       }
       if (round) {
         for (let i = 1; i <= 4; i++) {
@@ -420,14 +423,28 @@ export class LibraryScene {
   }
 
   /** A round table with black office chairs in the middle of each round reading area. */
-  private buildTables(areas: Vector3[][]) {
+  private buildTables() {
     const top: BufferGeometry[] = [];
     const black: BufferGeometry[] = [];
-    for (const pts of areas) {
-      const box = new Box3().setFromPoints(pts);
-      const size = box.getSize(new Vector3());
-      if (Math.min(size.x, size.z) < 2.6) continue;
-      const c = box.getCenter(new Vector3()).setY(0);
+    // Each letter (d1 to d12) is a half ring; two half rings facing each other make one reading circle
+    const halves = new Map<string, Column[]>();
+    for (const col of this.columns.values()) {
+      if (ROUND.test(col.id)) halves.set(col.id[0]!, [...(halves.get(col.id[0]!) ?? []), col]);
+    }
+    const circles: { center: Vector3; cols: Column[] }[] = [];
+    for (const cols of halves.values()) {
+      const fit = circleCenter(cols.map((col) => ({ x: col.center.x, y: col.center.z })));
+      if (!fit) continue;
+      const center = new Vector3(fit.x, 0, fit.y);
+      const twin = circles.find((c) => c.center.distanceTo(center) < 4);
+      if (twin) {
+        twin.center.lerp(center, 0.5);
+        twin.cols.push(...cols);
+      } else circles.push({ center, cols: [...cols] });
+    }
+    for (const { center: c, cols } of circles) {
+      const room = Math.min(...cols.map((col) => c.distanceTo(col.center) - col.depth / 2));
+      if (room < 1.5) continue; // no space for table and chairs
       const R = 0.62;
       const at = (g: BufferGeometry, x: number, y: number, z: number) => g.translate(c.x + x, y, c.z + z);
       top.push(at(new CylinderGeometry(R, R, 0.04, 48), 0, 0.74, 0));
@@ -665,8 +682,8 @@ export class LibraryScene {
     grad.height = 128;
     const g = grad.getContext("2d")!;
     const lg = g.createLinearGradient(0, 0, 0, 128);
-    lg.addColorStop(0, "rgba(255,255,255,0)");
-    lg.addColorStop(1, "rgba(255,255,255,1)");
+    lg.addColorStop(0, "#000"); // alphaMap reads the green channel, not alpha
+    lg.addColorStop(1, "#fff");
     g.fillStyle = lg;
     g.fillRect(0, 0, 2, 128);
     const beamMat = new MeshBasicMaterial({

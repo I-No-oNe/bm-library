@@ -167,11 +167,15 @@ results.addEventListener("click", (ev) => {
 // ------------------------------------------------------------------ book page
 
 let bookSeq = 0;
+/** A book that is still loading keeps its ?book= in the URL. */
+let pendingBook: string | null = params.get("book");
 
 async function openBook(id: string, push = true) {
   const seq = ++bookSeq;
+  pendingBook = id;
   const book = await catalog.book(id);
   if (seq !== bookSeq) return;
+  pendingBook = null;
   if (!book) return toast("הספר לא נמצא בקטלוג");
   state.detail = book;
   detailView.innerHTML = detailHtml(book);
@@ -264,7 +268,7 @@ function urlFor(book?: string) {
 }
 
 function syncUrl() {
-  history.replaceState(history.state, "", urlFor(state.detail?.id));
+  history.replaceState(history.state, "", urlFor(state.detail?.id ?? pendingBook ?? undefined));
 }
 
 window.addEventListener("popstate", () => {
