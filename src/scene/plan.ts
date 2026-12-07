@@ -37,7 +37,7 @@ export function parsePlan(svgText: string): Plan {
       if (points.length >= 3) plan.columns.push({ id: colId.toLowerCase(), rect: minAreaRect(points) });
     } else if (/[-_]bg$/.test(id)) continue; // floor of a round reading area: plain floor in 3D
     else if (id.startsWith("wall")) plan.plinths.push(...shapes());
-    else if (fill === "#333333") plan.blocks.push(...shapes());
+    else if (fill === "#333333" && id) plan.blocks.push(...shapes()); // unnamed dark paths are outline slivers
   }
   return plan;
 }

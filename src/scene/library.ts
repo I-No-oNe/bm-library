@@ -131,6 +131,8 @@ function arcSlab(cx: number, cz: number, ra: number, rb: number, from: number, u
   return g.rotateX(Math.PI / 2).translate(0, y + h, 0);
 }
 
+type Arc = { c: Vector3; r: number; face: 1 | -1; reach: number };
+
 export function webglAvailable(): boolean {
   try {
     return !!document.createElement("canvas").getContext("webgl2");
@@ -159,7 +161,8 @@ export class LibraryScene {
   private spot = new SpotLight("#ffd9a0", 0, 4.5, Math.PI / 7, 0.6, 1.2);
   private focusedAt = 0;
   /** Round cases: the centre and radius of the arc each one stands on. */
-  private arcs = new Map<string, { c: Vector3; r: number }>();
+  /** Round cases: ring centre, radius, aisle side (1 outward, -1 inward) and how far in their closed body reaches. */
+  private arcs = new Map<string, Arc>();
   private needsRender = true;
   private insets = { right: 0, bottom: 0 };
   private size = { w: 1, h: 1 };
@@ -261,10 +264,8 @@ export class LibraryScene {
       this.scene.add(m);
     };
     add(extrude(plan.plinths, 0.05), new MeshStandardMaterial({ color: "#9aa0a8", roughness: 0.6 }));
-    add(extrude(plan.blocks, WALL_H), [
-      new MeshStandardMaterial({ color: "#2a2d33", roughness: 0.9 }), // cut top
-      new MeshStandardMaterial({ color: "#ece8e0", roughness: 0.85 }), // white plaster sides
-    ]);
+    // Closed areas hold cases too: a flat grey floor zone, not walls that would swallow them
+    add(extrude(plan.blocks, 0.012), new MeshStandardMaterial({ color: "#a9a59e", roughness: 0.8 }), false);
 
     // Outer walls, cut at the same height
     const wallMat = new MeshStandardMaterial({ color: "#ece8e0", roughness: 0.85 });
@@ -301,7 +302,11 @@ export class LibraryScene {
     for (const col of this.columns.values()) col.front.copy(this.frontOf(col));
     floorMat.aoMap = this.contactShadows(w, d, this.buildTables());
 
-    for (const { center, r, cols } of this.ringRows()) for (const col of cols) this.arcs.set(col.id, { c: center, r });
+    for (const [col, arc] of this.ringArcs()) {
+      this.arcs.set(col.id, arc);
+      const phi = Math.atan2(col.center.z - arc.c.z, col.center.x - arc.c.x);
+      col.front.set(Math.cos(phi) * arc.face, 0, Math.sin(phi) * arc.face); // books face the aisle only
+    }
     this.buildCases(aniso);
     this.buildBooks(aniso);
     this.buildHitBoxes();
@@ -410,17 +415,17 @@ export class LibraryScene {
         const rb = arc.r + o.position.z;
         const th = phi + o.position.x / arc.r;
         bent.position.set(arc.c.x + rb * Math.cos(th), o.position.y, arc.c.z + rb * Math.sin(th));
-        bent.rotation.set(0, Math.PI / 2 - th, o.rotation.z);
+        bent.rotation.set(0, -Math.PI / 2 - th, o.rotation.z); // local x runs along +th, so a lean keeps its direction
         bent.scale.copy(o.scale);
         bent.updateMatrix();
         return bent.matrix.clone();
       };
       const inner = col.width - 2 * BOARD - 0.01;
-      const rowDepth = Math.min(0.26, col.depth / 2 - 0.03);
+      const rowDepth = Math.min(0.26, (arc ? col.depth : col.depth / 2) - 0.03); // round cases are single-sided
       for (let k = 0; k < col.shelves; k++) {
         const base = PLINTH + k * col.gap + BOARD;
         const maxH = col.gap - BOARD - 0.025;
-        for (const side of [1, -1]) {
+        for (const side of arc ? [arc.face] : [1, -1]) {
           const tall = rand() < 0.3; // some shelves hold folio volumes (Shas, Rambam)
           const fill = rand() < 0.08 ? 0.15 + rand() * 0.2 : 0.55 + rand() * 0.42; // a few shelves stand almost empty
           const end = -inner / 2 + inner * fill;
@@ -446,14 +451,15 @@ export class LibraryScene {
             if (rand() < 0.05) x += 0.02 + rand() * 0.08; // a gap where books were taken out
           }
           // The last book leans into the free space when there is room for it
-          if (x < inner / 2 - 0.12 && rand() < 0.45) {
-            const t = 0.025 + rand() * 0.02;
+          if (x < inner / 2 - 0.12 && rand() < 0.2) {
+            const t = 0.03 + rand() * 0.02;
             const h = Math.min(maxH, 0.21 + rand() * 0.06);
             const dd = Math.min(rowDepth, 0.17 + rand() * 0.06);
-            const lean = 0.22 + rand() * 0.12;
+            const lean = 0.1 + rand() * 0.1;
+            // Pivot on the bottom corner: the top corner touches the neighbour, the base sits on the shelf
             tmp.position.set(
-              x + (h / 2) * Math.sin(lean) + t / 2,
-              base + (h / 2) * Math.cos(lean),
+              x + (h / 2) * Math.sin(lean) + (t / 2) * Math.cos(lean),
+              base + (h / 2) * Math.cos(lean) + (t / 2) * Math.sin(lean),
               side * (col.depth / 2 - 0.012 - dd / 2),
             );
             tmp.rotation.set(0, 0, lean); // top rests against its neighbour
@@ -506,7 +512,7 @@ export class LibraryScene {
    */
   private curvedCase(
     col: Column,
-    { c, r }: { c: Vector3; r: number },
+    { c, r, face, reach }: Arc,
     ends: (-1 | 1)[],
     to: { wood: BufferGeometry[]; backs: BufferGeometry[]; accent: BufferGeometry[] },
   ) {
@@ -521,27 +527,33 @@ export class LibraryScene {
 
     const sector = (ra: number, rb: number, from: number, until: number, y: number, h: number) =>
       arcSlab(c.x, c.z, ra, rb, from, until, y, h);
-    // Board standing along the radius at angle a, pushed sideways by t
-    const radial = (a: number, len: number, y: number, h: number, thick: number, t = 0) => {
-      const rm = (r0 + r1) / 2;
-      return new BoxGeometry(len, h, thick)
+    // Board standing along the radius at angle a from ra to rb, pushed sideways by t
+    const radial = (a: number, ra: number, rb: number, y: number, h: number, thick: number, t = 0) => {
+      const rm = (ra + rb) / 2;
+      return new BoxGeometry(rb - ra, h, thick)
         .rotateY(-a)
         .translate(c.x + rm * Math.cos(a) - t * Math.sin(a), y + h / 2, c.z + rm * Math.sin(a) + t * Math.cos(a));
     };
 
-    to.wood.push(radial(a0 + dBoard / 2, col.depth, 0, H, BOARD), radial(a1 - dBoard / 2, col.depth, 0, H, BOARD));
-    to.backs.push(sector(r - 0.006, r + 0.006, a0 + dBoard, a1 - dBoard, PLINTH, H - PLINTH));
-    // Kick plate set back from both faces, grey like the library's
-    to.accent.push(sector(r0 + 0.04, r1 - 0.04, a0 + dBoard, a1 - dBoard, 0, PLINTH));
+    to.wood.push(radial(a0 + dBoard / 2, r0, r1, 0, H, BOARD), radial(a1 - dBoard / 2, r0, r1, 0, H, BOARD));
+    // Single-sided: a closed back on the side away from the aisle
+    const rear = face > 0 ? r0 : r1 - 0.012;
+    to.backs.push(sector(rear, rear + 0.012, a0 + dBoard, a1 - dBoard, 0, H));
+    // Kick plate set back from the aisle, grey like the library's
+    to.accent.push(sector(face > 0 ? r0 : r0 + 0.04, face > 0 ? r1 - 0.04 : r1, a0 + dBoard, a1 - dBoard, 0, PLINTH));
     for (let k = 0; k < col.shelves; k++) {
       to.wood.push(sector(r0 + 0.005, r1 - 0.005, a0 + dBoard, a1 - dBoard, PLINTH + k * col.gap, BOARD));
     }
     for (const side of ends) {
       const a = side < 0 ? a0 : a1;
       const out = side * 0.016; // the panel sits just outside the case end
-      to.wood.push(radial(a, col.depth + 0.02, 0, H, 0.03, out));
+      // Outer row panels also close the space between the two rows
+      const ra = face > 0 ? reach : r0 - 0.01;
+      const rb = face > 0 ? r1 + 0.01 : reach;
+      to.wood.push(radial(a, ra, rb, 0, H, 0.03, out));
+      const inset = (rb - ra) * 0.07;
       for (let i = 1; i <= 4; i++)
-        to.accent.push(radial(a, col.depth * 0.86, (H * i) / 5, 0.022, 0.004, out + side * 0.017));
+        to.accent.push(radial(a, ra + inset, rb - inset, (H * i) / 5, 0.022, 0.004, out + side * 0.017));
     }
   }
 
@@ -577,40 +589,45 @@ export class LibraryScene {
     return rows;
   }
 
-  /** One solid curved counter top over each half ring (both rows of cases), as in the library. */
-  private roundTops(): BufferGeometry[] {
-    const halves = new Map<
-      string,
-      { c: Vector3; r0: number; r1: number; angles: number[]; pads: number[]; H: number }
-    >();
-    for (const { half, center: c, r, cols } of this.ringRows()) {
-      const h = halves.get(half) ?? { c, r0: Infinity, r1: 0, angles: [], pads: [], H: 0 };
-      for (const col of cols) {
-        h.angles.push(Math.atan2(col.center.z - h.c.z, col.center.x - h.c.x));
-        h.pads.push(col.width / 2 / r);
-        h.r1 = Math.max(h.r1, r + col.depth / 2 + 0.02);
-        h.r0 = Math.min(h.r0, r - col.depth / 2 - 0.02);
-        h.H = Math.max(h.H, col.height);
-      }
-      halves.set(half, h);
+  /** Every round case with its row's arc: the outer row of a half ring closes the space up to the inner row's back. */
+  private ringArcs() {
+    const rows = this.ringRows();
+    const out = new Map<Column, Arc>();
+    for (const row of rows) {
+      const depth = Math.max(...row.cols.map((col) => col.depth));
+      const inner = rows.filter((o) => o.half === row.half && o.r < row.r).sort((a, b) => b.r - a.r)[0];
+      const face = inner ? 1 : rows.some((o) => o.half === row.half && o.r > row.r) ? -1 : 1;
+      const reach = inner
+        ? inner.r + Math.max(...inner.cols.map((col) => col.depth)) / 2
+        : face > 0
+          ? row.r - depth / 2
+          : row.r + depth / 2;
+      for (const col of row.cols) out.set(col, { c: row.center, r: row.r, face, reach });
     }
-    return [...halves.values()].map(({ c, r0, r1, angles, pads, H }) => {
-      // Unwrap angles around their mean so a ring crossing ±π stays one arc
+    return out;
+  }
+
+  /** Solid curved counter tops over each half ring, closing the space between its two rows. */
+  private roundTops(): BufferGeometry[] {
+    const tops: BufferGeometry[] = [];
+    for (const { cols } of this.ringRows()) {
+      const { c, r, face, reach } = this.arcs.get(cols[0]!.id)!;
+      const depth = Math.max(...cols.map((col) => col.depth));
+      const angles = cols.map((col) => Math.atan2(col.center.z - c.z, col.center.x - c.x));
+      // Unwrap angles around their mean so a row crossing ±π stays one arc
       const mid = Math.atan2(
         angles.reduce((t, a) => t + Math.sin(a), 0),
         angles.reduce((t, a) => t + Math.cos(a), 0),
       );
       const rel = angles.map((a) => Math.atan2(Math.sin(a - mid), Math.cos(a - mid)));
-      const pad = Math.max(...pads);
-      const a0 = mid + Math.min(...rel) - pad;
-      const a1 = mid + Math.max(...rel) + pad;
-      const shape = new Shape();
-      shape.absarc(c.x, c.z, r1, a0, a1, false);
-      shape.absarc(c.x, c.z, r0, a1, a0, true);
-      shape.closePath();
-      const g = new ExtrudeGeometry(shape, { depth: TOP, bevelEnabled: false, curveSegments: 64 });
-      return g.rotateX(Math.PI / 2).translate(0, H, 0);
-    });
+      const pad = (Math.max(...cols.map((col) => col.width)) / 2 + 0.05) / r; // past the end panels
+      // Aisle edge overhangs 2 cm; the back edge meets the other row's top (or the case back)
+      const ra = face > 0 ? Math.min(reach, r - depth / 2 - 0.02) : r - depth / 2 - 0.02;
+      const rb = face > 0 ? r + depth / 2 + 0.02 : r + depth / 2;
+      const H = Math.max(...cols.map((col) => col.height));
+      tops.push(arcSlab(c.x, c.z, ra, rb, mid + Math.min(...rel) - pad, mid + Math.max(...rel) + pad, H, TOP));
+    }
+    return tops;
   }
 
   /** A round table with black office chairs in the middle of each round reading area. */
@@ -888,7 +905,7 @@ export class LibraryScene {
       const phi = Math.atan2(col.center.z - c.z, col.center.x - c.x);
       const out = col.front.dot(new Vector3(Math.cos(phi), 0, Math.sin(phi))) > 0 ? 1 : -1;
       const half = inner / 2 / r;
-      const rb = r + out * 0.014;
+      const rb = r - out * (col.depth / 2 - 0.02); // just in front of the closed back
       const rf = r + out * (col.depth / 2 + 0.008);
       back = arcSlab(c.x, c.z, rb - 0.001, rb + 0.001, phi - half, phi + half, y, h - 0.004);
       const post = (a: number) =>
