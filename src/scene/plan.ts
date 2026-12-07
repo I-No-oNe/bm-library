@@ -13,8 +13,8 @@ export interface Plan {
   plinths: Shape[];
   /** closed or unused areas */
   blocks: Shape[];
-  /** middle of the entrance door; the hall lies towards -y */
-  entrance?: { x: number; y: number; width: number };
+  /** middle of the entrance door, the lobby towards -y; its wall runs along y from wall[0] to wall[1] */
+  entrance?: { x: number; y: number; width: number; wall: [number, number] };
 }
 
 export function parsePlan(svgText: string): Plan {
@@ -25,8 +25,10 @@ export function parsePlan(svgText: string): Plan {
   const door = svg.querySelector("#entrance");
   if (door) {
     const n = (a: string) => Number(door.getAttribute(a) || 0);
-    plan.entrance = { x: n("x") + n("width") / 2, y: n("y") + n("height") / 2, width: n("width") };
+    const [from = n("x"), to = n("x") + n("width")] = (door.getAttribute("data-wall") || "").split(" ").map(Number);
+    plan.entrance = { x: n("x") + n("width") / 2, y: n("y") + n("height") / 2, width: n("width"), wall: [from, to] };
   }
+  const lobby = door?.getAttribute("data-lobby"); // the area the door opens into is open floor, not closed
 
   for (const path of data.paths) {
     const node = path.userData?.node as Element | undefined;
@@ -44,7 +46,7 @@ export function parsePlan(svgText: string): Plan {
       if (points.length >= 3) plan.columns.push({ id: colId.toLowerCase(), rect: minAreaRect(points) });
     } else if (/[-_]bg$/.test(id)) continue; // floor of a round reading area: plain floor in 3D
     else if (id.startsWith("wall")) plan.plinths.push(...shapes());
-    else if (fill === "#333333" && id) plan.blocks.push(...shapes()); // unnamed dark paths are outline slivers
+    else if (fill === "#333333" && id && id !== lobby) plan.blocks.push(...shapes()); // unnamed dark paths are outline slivers
   }
   return plan;
 }

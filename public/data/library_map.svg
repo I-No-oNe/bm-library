@@ -2,7 +2,7 @@
 <rect width="1047" height="2221" fill="#1E1E1E"/>
 <g id="frame">
 <rect width="1042" height="2218" transform="translate(5 1.21985)" fill="white"/>
-<rect id="entrance" x="395" y="1889.22" width="50" height="8" fill="none"/>
+<rect id="entrance" x="855" y="1890.22" width="50" height="8" fill="none" data-wall="698 1047" data-lobby="Vector 1"/>
 <rect id="empty" x="324" y="1893.22" width="723" height="326" fill="#333333"/>
 <path id="Vector 1" d="M698 1894.22V1859.72L806.5 1718.22L1047 1718.22V1894.22H698Z" fill="#333333"/>
 </g>

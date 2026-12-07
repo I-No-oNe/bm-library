@@ -177,7 +177,7 @@ export class LibraryScene {
   /** Round cases: ring centre, radius, aisle side (1 outward, -1 inward) and how far in their closed body reaches. */
   private arcs = new Map<string, Arc>();
   /** Middle of the entrance door, the hall towards -z; the reception desk and walls by it block the way */
-  private entrance: Vector3 | null = null;
+  private entrance: { at: Vector3; left: number; right: number } | null = null;
   private obstacles: { c: Vector3; hx: number; hz: number }[] = [];
   private tableSpots: Vector3[] = [];
   private walk: { blocked: Uint8Array; cols: number; rows: number } | null = null;
@@ -321,7 +321,10 @@ export class LibraryScene {
     for (const col of this.columns.values()) col.front.copy(this.frontOf(col));
     this.tableSpots = this.buildTables();
     floorMat.aoMap = this.contactShadows(w, d, this.tableSpots);
-    if (plan.entrance) this.entrance = toWorld(plan.entrance.x, plan.entrance.y);
+    if (plan.entrance) {
+      const { x, y, wall } = plan.entrance;
+      this.entrance = { at: toWorld(x, y), left: (x - wall[0]) * S, right: (wall[1] - x) * S };
+    }
 
     for (const [col, arc] of this.ringArcs()) {
       this.arcs.set(col.id, arc);
@@ -709,17 +712,17 @@ export class LibraryScene {
    * The way in, as in the video: a door in a short wall, and on the left as you enter the reception
    * desk (tall maple front with grey stripes, a low work top behind it with a computer and a chair).
    */
-  private buildEntrance(e: Vector3, to: Record<"wood" | "accent" | "dark" | "white", BufferGeometry[]>) {
+  private buildEntrance(
+    { at: e, left, right }: { at: Vector3; left: number; right: number },
+    to: Record<"wood" | "accent" | "dark" | "white", BufferGeometry[]>,
+  ) {
     const box = (list: BufferGeometry[], sx: number, sy: number, sz: number, x: number, y: number, z: number) =>
       list.push(new BoxGeometry(sx, sy, sz).translate(e.x + x, y, e.z + z));
-    // ponytail: wall spans fitted to this plan (left cases to the cases on the closed area's edge)
-    const left = 1.9;
-    const right = 1.75;
     const half = 0.5; // door opening
     box(to.white, left - half, WALL_H, 0.12, -(left + half) / 2, WALL_H / 2, 0);
     box(to.white, right - half, WALL_H, 0.12, (right + half) / 2, WALL_H / 2, 0);
     for (const x of [-half, half]) box(to.wood, 0.06, WALL_H + 0.02, 0.16, x, (WALL_H + 0.02) / 2, 0); // jambs
-    // Maple door leaf standing open into the lobby, with its narrow glass strip
+    // Maple door leaf standing open towards the corridor, with its narrow glass strip
     box(to.wood, 0.04, WALL_H, 0.9, -half + 0.03, WALL_H / 2, 0.08 + 0.45);
     box(to.dark, 0.044, WALL_H * 0.7, 0.1, -half + 0.03, WALL_H * 0.5, 0.08 + 0.78);
     box(to.dark, 1.1, 0.008, 0.7, 0, 0.004, -0.5); // door mat
@@ -728,10 +731,15 @@ export class LibraryScene {
       { c: e.clone().setX(e.x + (right + half) / 2), hx: (right - half) / 2, hz: 0.06 },
     );
 
-    // Reception desk: long side along the walk in, its front towards the entrance path (+x)
-    const d = new Vector3(e.x - 0.55, 0, e.z - 1.6);
+    // White pillar the desk stands by
+    box(to.white, 0.45, WALL_H, 0.45, 0.45, WALL_H / 2, -3);
+    this.obstacles.push({ c: new Vector3(e.x + 0.45, 0, e.z - 3), hx: 0.23, hz: 0.23 });
+
+    // Reception desk ahead on the left, its striped front facing the door (+z).
+    // Desk-local x runs from the work side to the front (world +z), local z along its length (world x).
+    const d = new Vector3(e.x - 0.4, 0, e.z - 2.3);
     const at = (list: BufferGeometry[], sx: number, sy: number, sz: number, x: number, y: number, z: number) =>
-      box(list, sx, sy, sz, d.x - e.x + x, y, d.z - e.z + z);
+      box(list, sz, sy, sx, d.x - e.x + z, y, d.z - e.z + x);
     const L = 1.6;
     at(to.wood, 0.04, 1.08, L, 0.29, 0.54, 0); // tall front
     for (const y of [0.32, 0.52, 0.72]) at(to.accent, 0.006, 0.035, L - 0.12, 0.313, y, 0);
@@ -751,7 +759,7 @@ export class LibraryScene {
       [-0.75, 0.35],
     ] as const)
       at(to.dark, 0.025, 0.45, 0.025, x, 0.225, z);
-    this.obstacles.push({ c: d.clone().setX(d.x - 0.25), hx: 0.6, hz: L / 2 });
+    this.obstacles.push({ c: d.clone().setZ(d.z - 0.25), hx: L / 2, hz: 0.6 });
 
     const el = document.createElement("div");
     el.className = "scene-label scene-label-entry";
@@ -811,12 +819,13 @@ export class LibraryScene {
           }
       return null;
     };
-    const start = near(cell(this.entrance.clone().setZ(this.entrance.z - 0.45)));
+    const door = this.entrance.at;
+    const start = near(cell(door.clone().setZ(door.z - 0.45)));
     const goal = near(cell(col.center.clone().addScaledVector(col.front, col.depth / 2 + 0.5)));
     const path = start && goal && findPath(blocked, cols, rows, start, goal);
     if (!path) return;
     const pts = [
-      this.entrance.clone(),
+      door.clone(),
       ...path.map(([i, j]) => new Vector3(min.x + (i + 0.5) * CELL, 0, min.z + (j + 0.5) * CELL)),
     ];
     const dots: Vector3[] = [];
