@@ -1,0 +1,717 @@
+// The 3D library: built from the floor plan, lit like a reading room, and able to fly to a shelf.
+//
+// Scale: 1 SVG unit = 2 cm. World axes: x = SVG x, z = SVG y, y = up. Shelf 1 is the top shelf.
+
+import {
+  ACESFilmicToneMapping,
+  AdditiveBlending,
+  Box3,
+  BoxGeometry,
+  BufferGeometry,
+  CanvasTexture,
+  Color,
+  CylinderGeometry,
+  DirectionalLight,
+  DoubleSide,
+  EdgesGeometry,
+  ExtrudeGeometry,
+  Fog,
+  Group,
+  HemisphereLight,
+  InstancedMesh,
+  LineBasicMaterial,
+  LineSegments,
+  Matrix4,
+  Mesh,
+  MeshBasicMaterial,
+  MeshStandardMaterial,
+  Object3D,
+  PCFShadowMap,
+  PerspectiveCamera,
+  PlaneGeometry,
+  PMREMGenerator,
+  Quaternion,
+  Raycaster,
+  RingGeometry,
+  Scene,
+  Sphere,
+  Spherical,
+  SpotLight,
+  SRGBColorSpace,
+  Timer,
+  Vector2,
+  Vector3,
+  Vector4,
+  WebGLRenderer,
+  type Material,
+  type Shape,
+} from "three";
+import CameraControls from "camera-controls";
+import { CSS2DObject, CSS2DRenderer } from "three/addons/renderers/CSS2DRenderer.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import type { Plan } from "./plan";
+import { feltTexture, rng, spineTexture, stoneTexture, woodTexture } from "./textures";
+
+CameraControls.install({
+  THREE: { Vector2, Vector3, Vector4, Quaternion, Matrix4, Spherical, Box3, Sphere, Raycaster },
+});
+
+const S = 0.02; // metres per SVG unit
+const GAP = 0.34; // height of one shelf slot
+const PLINTH = 0.08;
+const BOARD = 0.022;
+const TOP = 0.03;
+const WALL_H = 1.15; // closed areas are cut at this height, like an architectural model
+const GOLD = new Color("#f2c46b");
+const BASE_FOV = 42;
+
+// Seforim: mostly dark leather and cloth with gilt spines, plus a share of brighter modern bindings.
+const SEFORIM = [
+  "#1a1414",
+  "#221a16",
+  "#2b1a14",
+  "#3a1416",
+  "#4a1418",
+  "#5c1a1c",
+  "#1a2236",
+  "#14213d",
+  "#1f2d4a",
+  "#18301f",
+  "#203a26",
+  "#3b2716",
+  "#4a2f1a",
+  "#5a3a20",
+  "#2a2a2e",
+].map((c) => new Color(c));
+const BRIGHT = [
+  "#9b2226",
+  "#ae2012",
+  "#bb3e03",
+  "#ca6702",
+  "#ee9b00",
+  "#0a9396",
+  "#005f73",
+  "#2456a6",
+  "#6a3d9a",
+  "#2e8b57",
+  "#e9d8a6",
+  "#c9b48a",
+].map((c) => new Color(c));
+
+export interface Column {
+  id: string;
+  center: Vector3; // floor level
+  width: number;
+  depth: number;
+  angle: number;
+  shelves: number;
+  /** height of one shelf slot */
+  gap: number;
+  height: number;
+  /** unit vector from the column into the aisle where people stand */
+  front: Vector3;
+}
+
+export interface FocusHit {
+  col: string;
+  shelf: number;
+}
+
+const prefersReducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+export function webglAvailable(): boolean {
+  try {
+    return !!document.createElement("canvas").getContext("webgl2");
+  } catch {
+    return false;
+  }
+}
+
+export class LibraryScene {
+  readonly columns = new Map<string, Column>();
+  onColumnClick: ((col: Column | null, screen: { x: number; y: number }) => void) | null = null;
+
+  private renderer: WebGLRenderer;
+  private labels: CSS2DRenderer;
+  private scene = new Scene();
+  private camera = new PerspectiveCamera(42, 1, 0.05, 400);
+  private controls: CameraControls;
+  private timer = new Timer();
+  private floorBox = new Box3();
+  private highlight = new Group();
+  private hitMesh!: InstancedMesh;
+  private hitOrder: Column[] = [];
+  private pulse: { mat: MeshBasicMaterial; base: number }[] = [];
+  private rings: Mesh[] = [];
+  private needsRender = true;
+  private insets = { right: 0, bottom: 0 };
+  private size = { w: 1, h: 1 };
+  private disposed = false;
+
+  constructor(
+    private container: HTMLElement,
+    plan: Plan,
+    shelvesFor: (col: string) => number,
+  ) {
+    const coarse = matchMedia("(pointer: coarse)").matches;
+    this.renderer = new WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, coarse ? 1.75 : 2));
+    this.renderer.outputColorSpace = SRGBColorSpace;
+    this.renderer.toneMapping = ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = PCFShadowMap;
+    this.renderer.shadowMap.autoUpdate = false; // the room never moves: draw shadows once
+    container.appendChild(this.renderer.domElement);
+
+    this.labels = new CSS2DRenderer();
+    this.labels.domElement.className = "scene-labels";
+    container.appendChild(this.labels.domElement);
+
+    const bg = new Color("#0e1014");
+    this.scene.background = bg;
+    this.scene.fog = new Fog(bg, 45, 110);
+    const pmrem = new PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.55;
+    pmrem.dispose();
+
+    this.controls = new CameraControls(this.camera, this.renderer.domElement);
+    this.controls.dollyToCursor = true;
+    this.controls.minDistance = 0.8;
+    this.controls.maxDistance = 95;
+    this.controls.maxPolarAngle = Math.PI * 0.46;
+    this.controls.smoothTime = 0.55;
+    this.controls.addEventListener("update", () => (this.needsRender = true));
+
+    this.build(plan, shelvesFor, coarse);
+    this.scene.add(this.highlight);
+    this.controls.setBoundary(this.floorBox.clone().expandByScalar(2));
+
+    new ResizeObserver(() => this.resize()).observe(container);
+    this.resize();
+    this.bindPicking();
+    this.overview(false);
+    this.renderer.shadowMap.needsUpdate = true;
+    this.renderer.setAnimationLoop(() => this.tick());
+  }
+
+  // ---------------------------------------------------------------- building
+
+  private build(plan: Plan, shelvesFor: (col: string) => number, coarse: boolean) {
+    const aniso = this.renderer.capabilities.getMaxAnisotropy();
+    const w = plan.width * S;
+    const d = plan.height * S;
+    const toWorld = (x: number, y: number) => new Vector3((x - plan.width / 2) * S, 0, (y - plan.height / 2) * S);
+    this.floorBox.set(new Vector3(-w / 2, 0, -d / 2), new Vector3(w / 2, 2.2, d / 2));
+
+    // Floor
+    const stone = stoneTexture(aniso);
+    stone.repeat.set(w / 2.4, d / 2.4);
+    const floor = new Mesh(
+      new PlaneGeometry(w, d),
+      new MeshStandardMaterial({ map: stone, roughness: 0.42, metalness: 0, envMapIntensity: 0.8 }),
+    );
+    floor.rotation.x = -Math.PI / 2;
+    floor.receiveShadow = true;
+    this.scene.add(floor);
+
+    // Plan shapes, extruded straight up
+    const extrude = (shapes: Shape[], height: number) => {
+      if (!shapes.length) return null;
+      const g = new ExtrudeGeometry(shapes, {
+        depth: height / S,
+        bevelEnabled: false,
+        curveSegments: 24,
+      });
+      g.rotateX(Math.PI / 2);
+      g.translate(0, height / S, 0);
+      g.scale(S, S, S);
+      g.translate((-plan.width / 2) * S, 0, (-plan.height / 2) * S);
+      return g;
+    };
+    const felt = feltTexture(aniso);
+    felt.repeat.set(0.5, 0.5);
+    const add = (g: BufferGeometry | null, mat: Material | Material[], shadows = true) => {
+      if (!g) return;
+      const m = new Mesh(g, mat);
+      m.castShadow = shadows;
+      m.receiveShadow = true;
+      this.scene.add(m);
+    };
+    add(extrude(plan.rugs, 0.012), new MeshStandardMaterial({ color: "#5a1f24", map: felt, roughness: 1 }), false);
+    add(extrude(plan.plinths, 0.05), new MeshStandardMaterial({ color: "#2b211b", roughness: 0.7 }));
+    add(extrude(plan.blocks, WALL_H), [
+      new MeshStandardMaterial({ color: "#23262d", roughness: 0.9 }), // cut top
+      new MeshStandardMaterial({ color: "#e6d8bd", roughness: 0.9 }), // Jerusalem stone sides
+    ]);
+
+    // Outer walls, cut at the same height
+    const wallMat = new MeshStandardMaterial({ color: "#e6d8bd", roughness: 0.9 });
+    const T = 0.24;
+    for (const [sx, sz, px, pz] of [
+      [w + 2 * T, T, 0, -d / 2 - T / 2],
+      [w + 2 * T, T, 0, d / 2 + T / 2],
+      [T, d, -w / 2 - T / 2, 0],
+      [T, d, w / 2 + T / 2, 0],
+    ] as const) {
+      const wall = new Mesh(new BoxGeometry(sx, WALL_H, sz), wallMat);
+      wall.position.set(px, WALL_H / 2, pz);
+      wall.castShadow = wall.receiveShadow = true;
+      this.scene.add(wall);
+    }
+
+    // Columns. The round reading areas (D–G) get one common height, whatever their shelf count.
+    const ROUND = /^[d-g]\d/;
+    const roundMax = Math.max(1, ...plan.columns.filter((c) => ROUND.test(c.id)).map((c) => shelvesFor(c.id)));
+    for (const { id, rect } of plan.columns) {
+      const shelves = Math.max(1, shelvesFor(id));
+      const span = (ROUND.test(id) ? Math.max(roundMax, shelves) : shelves) * GAP;
+      this.columns.set(id, {
+        id,
+        center: toWorld(rect.cx, rect.cy),
+        width: rect.width * S,
+        depth: rect.depth * S,
+        angle: Math.atan2(-rect.uy, rect.ux),
+        shelves,
+        gap: span / shelves,
+        height: PLINTH + span + TOP,
+        front: new Vector3(),
+      });
+    }
+    for (const col of this.columns.values()) col.front.copy(this.frontOf(col));
+
+    this.buildCases(aniso);
+    this.buildBooks(aniso);
+    this.buildHitBoxes();
+    this.buildLights(w, d, coarse);
+  }
+
+  /** Of the two long sides, the one with more free floor in front of it. */
+  private frontOf(col: Column): Vector3 {
+    const n = new Vector3(Math.sin(col.angle), 0, Math.cos(col.angle)); // local +z
+    const clearance = (dir: Vector3) => {
+      const probe = col.center.clone().addScaledVector(dir, col.depth / 2 + 0.9);
+      let min = Math.min(
+        probe.x - this.floorBox.min.x,
+        this.floorBox.max.x - probe.x,
+        probe.z - this.floorBox.min.z,
+        this.floorBox.max.z - probe.z,
+      );
+      for (const o of this.columns.values()) {
+        if (o !== col) min = Math.min(min, probe.distanceTo(o.center) - Math.min(o.width, o.depth) / 2);
+      }
+      return min;
+    };
+    return clearance(n) >= clearance(n.clone().negate()) ? n : n.negate();
+  }
+
+  private placement(col: Column) {
+    return new Matrix4().compose(
+      col.center,
+      new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), col.angle),
+      new Vector3(1, 1, 1),
+    );
+  }
+
+  private buildCases(aniso: number) {
+    const parts: BufferGeometry[] = [];
+    const box = (sx: number, sy: number, sz: number, x: number, y: number, z: number, m: Matrix4) =>
+      parts.push(new BoxGeometry(sx, sy, sz).translate(x, y, z).applyMatrix4(m));
+
+    for (const col of this.columns.values()) {
+      const m = this.placement(col);
+      const { width: W, depth: D, height: H, shelves: n } = col;
+      box(BOARD, H, D, -W / 2 + BOARD / 2, H / 2, 0, m);
+      box(BOARD, H, D, W / 2 - BOARD / 2, H / 2, 0, m);
+      box(W + 0.02, TOP, D + 0.02, 0, H - TOP / 2, 0, m);
+      box(W - 2 * BOARD, PLINTH, D - 0.05, 0, PLINTH / 2, 0, m);
+      // centre panel: cases are double-sided
+      box(W - 2 * BOARD, H - PLINTH - TOP, 0.012, 0, PLINTH + (H - PLINTH - TOP) / 2, 0, m);
+      for (let k = 0; k < n; k++) box(W - 2 * BOARD, BOARD, D - 0.01, 0, PLINTH + k * col.gap + BOARD / 2, 0, m);
+    }
+    const wood = woodTexture(aniso);
+    const mesh = new Mesh(
+      mergeGeometries(parts),
+      new MeshStandardMaterial({ map: wood, roughness: 0.4, metalness: 0, envMapIntensity: 1 }),
+    );
+    parts.forEach((p) => p.dispose());
+    mesh.castShadow = mesh.receiveShadow = true;
+    this.scene.add(mesh);
+  }
+
+  private buildBooks(aniso: number) {
+    const rand = rng(42);
+    const matrices: Matrix4[] = [];
+    const colors: Color[] = [];
+    const tmp = new Object3D();
+
+    for (const col of this.columns.values()) {
+      const m = this.placement(col);
+      const inner = col.width - 2 * BOARD - 0.01;
+      const rowDepth = Math.min(0.26, col.depth / 2 - 0.03);
+      for (let k = 0; k < col.shelves; k++) {
+        const base = PLINTH + k * col.gap + BOARD;
+        const maxH = col.gap - BOARD - 0.025;
+        for (const side of [1, -1]) {
+          const tall = rand() < 0.3; // some shelves hold folio volumes (Shas, Rambam)
+          let x = -inner / 2 + rand() * 0.03;
+          const fill = 0.82 + rand() * 0.17; // how full this shelf is
+          while (x < inner / 2 - 0.03 && x < -inner / 2 + inner * fill) {
+            const t = 0.02 + rand() * rand() * 0.05;
+            const h = Math.min(maxH, tall ? 0.29 + rand() * 0.06 : 0.2 + rand() * 0.07);
+            const dd = Math.min(rowDepth, 0.15 + rand() * 0.1);
+            if (x + t > inner / 2) break;
+            tmp.position.set(x + t / 2, base + h / 2, side * (col.depth / 2 - 0.012 - dd / 2));
+            tmp.rotation.set(0, 0, 0);
+            tmp.scale.set(t, h, dd);
+            tmp.updateMatrix();
+            matrices.push(new Matrix4().multiplyMatrices(m, tmp.matrix));
+            const set = rand() < 0.72 ? SEFORIM : BRIGHT;
+            const c = set[Math.floor(rand() * set.length)]!.clone();
+            c.offsetHSL((rand() - 0.5) * 0.02, (rand() - 0.5) * 0.1, (rand() - 0.5) * 0.08);
+            colors.push(c);
+            x += t + (rand() < 0.04 ? 0.01 + rand() * 0.03 : 0.0012);
+          }
+        }
+      }
+    }
+
+    const books = new InstancedMesh(
+      new BoxGeometry(1, 1, 1),
+      new MeshStandardMaterial({ map: spineTexture(aniso), roughness: 0.78, metalness: 0.02 }),
+      matrices.length,
+    );
+    matrices.forEach((mx, i) => {
+      books.setMatrixAt(i, mx);
+      books.setColorAt(i, colors[i]!);
+    });
+    books.castShadow = false;
+    books.receiveShadow = true;
+    books.computeBoundingSphere();
+    this.scene.add(books);
+  }
+
+  private buildHitBoxes() {
+    this.hitOrder = [...this.columns.values()];
+    this.hitMesh = new InstancedMesh(
+      new BoxGeometry(1, 1, 1),
+      new MeshBasicMaterial({ visible: false }),
+      this.hitOrder.length,
+    );
+    const tmp = new Object3D();
+    this.hitOrder.forEach((col, i) => {
+      tmp.position.set(col.center.x, col.height / 2, col.center.z);
+      tmp.rotation.set(0, col.angle, 0);
+      tmp.scale.set(col.width, col.height, col.depth);
+      tmp.updateMatrix();
+      this.hitMesh.setMatrixAt(i, tmp.matrix);
+    });
+    this.hitMesh.computeBoundingSphere();
+    this.scene.add(this.hitMesh);
+  }
+
+  private buildLights(w: number, d: number, coarse: boolean) {
+    this.scene.add(new HemisphereLight("#fff1dc", "#3a2a1c", 0.75));
+    const sun = new DirectionalLight("#ffe2b8", 2.4);
+    sun.position.set(-w * 0.6, 26, -d * 0.25);
+    sun.castShadow = true;
+    const size = coarse ? 1024 : 2048;
+    sun.shadow.mapSize.set(size, size);
+    const cam = sun.shadow.camera;
+    const r = Math.hypot(w, d) / 2 + 1;
+    cam.left = cam.bottom = -r;
+    cam.right = cam.top = r;
+    cam.near = 1;
+    cam.far = 80;
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = 0.02;
+    sun.shadow.radius = 3;
+    this.scene.add(sun, sun.target);
+  }
+
+  // ---------------------------------------------------------------- camera
+
+  /** The whole library, long side across the screen. */
+  overview(animate = true) {
+    this.flyToken++;
+    this.controls.smoothTime = 0.55;
+    const portrait = this.size.h > this.size.w;
+    const c = this.floorBox.getCenter(new Vector3());
+    const span = portrait ? this.floorBox.max.z - this.floorBox.min.z : this.floorBox.max.x - this.floorBox.min.x;
+    const dist = Math.max(28, span * (portrait ? 1.05 : 0.8));
+    const dir = portrait ? new Vector3(0.35, 1.1, 1) : new Vector3(1, 1.15, 0.3);
+    const pos = c.clone().addScaledVector(dir.normalize(), dist);
+    void this.controls.setLookAt(pos.x, pos.y, pos.z, c.x, 0, c.z, animate && !prefersReducedMotion());
+  }
+
+  /** Highlight the shelves and fly there. */
+  focus(hits: FocusHit[], label: string) {
+    this.clearFocus();
+    const cols = [...new Set(hits.map((h) => h.col))].map((id) => this.columns.get(id)).filter((c) => !!c);
+    if (!cols.length) return false;
+
+    for (const h of hits) {
+      const col = this.columns.get(h.col);
+      if (col) this.addShelfGlow(col, Math.min(Math.max(h.shelf, 1), col.shelves));
+    }
+    for (const col of cols) this.addBeacon(col);
+    this.addLabel(cols[0]!, label);
+
+    const animate = !prefersReducedMotion();
+    if (cols.length === 1) {
+      const col = cols[0]!;
+      const shelf = Math.min(Math.max(hits[0]!.shelf, 1), col.shelves);
+      const target = this.shelfCenter(col, shelf);
+      // Far enough back to see the whole case in the visible part of the canvas
+      const tan = Math.tan((BASE_FOV * Math.PI) / 360) / this.size.h;
+      const tanW = tan * (this.size.w - this.insets.right);
+      const tanH = tan * (this.size.h - this.insets.bottom);
+      const dist = Math.min(9, Math.max((col.width * 0.85) / tanW, 0.6 / tanH));
+      // In a narrow aisle the case opposite is in the way: rise until the view clears its top
+      let y = target.y + 0.35;
+      const ray = new Raycaster(target, col.front, 0, dist);
+      const block = ray.intersectObject(this.hitMesh).find((h) => this.hitOrder[h.instanceId!] !== col);
+      if (block) {
+        const other = this.hitOrder[block.instanceId!]!;
+        y = Math.max(y, target.y + ((other.height + 0.2 - target.y) * dist) / Math.max(block.distance, 0.3));
+      }
+      const pos = target.clone().addScaledVector(col.front, dist).setY(y);
+      pos.addScaledVector(new Vector3(-col.front.z, 0, col.front.x), dist * 0.12); // slight angle reads as 3D
+      this.flyTo(pos, target, animate);
+    } else {
+      const box = new Box3();
+      for (const col of cols) {
+        box.expandByPoint(col.center.clone().setY(col.height));
+        box.expandByPoint(col.center.clone().setY(0));
+      }
+      const c = box.getCenter(new Vector3());
+      const r = Math.max(2.5, box.getSize(new Vector3()).length() / 2);
+      const avgFront = cols.reduce((a, col) => a.add(col.front), new Vector3()).normalize();
+      const dir = avgFront.lengthSq() > 0.1 ? avgFront.setY(1.1).normalize() : new Vector3(0.3, 1, 0.6).normalize();
+      const dist = (r / Math.sin((this.camera.fov * Math.PI) / 360)) * 1.1;
+      const pos = c.clone().addScaledVector(dir, dist);
+      this.flyTo(pos, c.clone().setY(c.y * 0.5), animate);
+    }
+    this.needsRender = true;
+    return true;
+  }
+
+  private flyToken = 0;
+
+  /** A swoop rather than a slide: lift up and over the shelves, then dive in. */
+  private flyTo(pos: Vector3, target: Vector3, animate: boolean) {
+    const token = ++this.flyToken;
+    const set = (p: Vector3, t: Vector3, smooth: boolean) =>
+      void this.controls.setLookAt(p.x, p.y, p.z, t.x, t.y, t.z, smooth);
+    if (!animate) return set(pos, target, false);
+    const from = this.camera.position.clone();
+    const lift = Math.min(7, from.distanceTo(pos) * 0.22);
+    const mid = from
+      .clone()
+      .lerp(pos, 0.55)
+      .setY(Math.max(from.y, pos.y) + lift);
+    const midTarget = this.controls.getTarget(new Vector3()).lerp(target, 0.7);
+    this.controls.smoothTime = 0.26;
+    set(mid, midTarget, true);
+    setTimeout(() => {
+      if (token !== this.flyToken) return;
+      this.controls.smoothTime = 0.42;
+      set(pos, target, true);
+    }, 240);
+  }
+
+  get hasFocus() {
+    return this.highlight.children.length > 0;
+  }
+
+  clearFocus() {
+    this.highlight.traverse((o) => {
+      if (o instanceof CSS2DObject) o.element.remove();
+      if (o instanceof Mesh || o instanceof LineSegments) o.geometry.dispose();
+    });
+    this.highlight.clear();
+    this.pulse = [];
+    this.rings = [];
+    this.needsRender = true;
+  }
+
+  /** Room the panel or bottom sheet takes over the canvas, so the view centres in what is visible. */
+  setInsets(right: number, bottom: number) {
+    this.insets = { right, bottom };
+    this.updateProjection();
+  }
+
+  private shelfCenter(col: Column, shelf: number) {
+    const y = PLINTH + (col.shelves - shelf) * col.gap + col.gap / 2 + BOARD / 2;
+    return col.center
+      .clone()
+      .setY(y)
+      .addScaledVector(col.front, col.depth / 4);
+  }
+
+  // ---------------------------------------------------------------- highlight
+
+  private addShelfGlow(col: Column, shelf: number) {
+    const m = this.placement(col);
+    const y = PLINTH + (col.shelves - shelf) * col.gap + BOARD;
+    const sideZ =
+      (col.depth / 4) * (col.front.dot(new Vector3(Math.sin(col.angle), 0, Math.cos(col.angle))) > 0 ? 1 : -1);
+    const geo = new BoxGeometry(col.width - 0.02, col.gap - BOARD + 0.004, col.depth / 2 + 0.02);
+    geo.translate(0, y + (col.gap - BOARD) / 2, sideZ);
+    geo.applyMatrix4(m);
+    const mat = new MeshBasicMaterial({
+      color: GOLD,
+      transparent: true,
+      opacity: 0.3,
+      blending: AdditiveBlending,
+      depthWrite: false,
+    });
+    this.highlight.add(new Mesh(geo, mat));
+    this.pulse.push({ mat, base: 0.3 });
+
+    // Gold light strips along the shelf's front edge, above and below the books
+    const stripMat = new MeshBasicMaterial({ color: GOLD });
+    const frontZ = sideZ * 2 + Math.sign(sideZ) * 0.012;
+    for (const sy of [y - BOARD / 2, y + col.gap - BOARD - 0.004]) {
+      const strip = new BoxGeometry(col.width - 2 * BOARD, 0.014, 0.012).translate(0, sy, frontZ).applyMatrix4(m);
+      this.highlight.add(new Mesh(strip, stripMat));
+    }
+    const edges = new LineSegments(
+      new EdgesGeometry(geo),
+      new LineBasicMaterial({ color: GOLD, transparent: true, opacity: 0.95 }),
+    );
+    this.highlight.add(edges);
+
+    const spot = new SpotLight("#ffd9a0", 14, 4.5, Math.PI / 7, 0.6, 1.2);
+    const target = this.shelfCenter(col, shelf);
+    spot.position
+      .copy(target)
+      .addScaledVector(col.front, 1.6)
+      .add(new Vector3(0, 0.9, 0));
+    spot.target.position.copy(target);
+    this.highlight.add(spot, spot.target);
+  }
+
+  private addBeacon(col: Column) {
+    const grad = document.createElement("canvas");
+    grad.width = 2;
+    grad.height = 128;
+    const g = grad.getContext("2d")!;
+    const lg = g.createLinearGradient(0, 0, 0, 128);
+    lg.addColorStop(0, "rgba(255,255,255,0)");
+    lg.addColorStop(1, "rgba(255,255,255,1)");
+    g.fillStyle = lg;
+    g.fillRect(0, 0, 2, 128);
+    const beamMat = new MeshBasicMaterial({
+      color: GOLD,
+      alphaMap: new CanvasTexture(grad),
+      transparent: true,
+      opacity: 0.55,
+      blending: AdditiveBlending,
+      depthWrite: false,
+      side: DoubleSide,
+    });
+    const beam = new Mesh(new CylinderGeometry(0.16, 0.16, 6, 24, 1, true), beamMat);
+    beam.position.set(col.center.x, col.height + 3, col.center.z);
+    this.highlight.add(beam);
+    this.pulse.push({ mat: beamMat, base: 0.5 });
+
+    const ring = new Mesh(
+      new RingGeometry(0.85, 1, 64),
+      new MeshBasicMaterial({
+        color: GOLD,
+        transparent: true,
+        opacity: 0.6,
+        depthWrite: false,
+        blending: AdditiveBlending,
+      }),
+    );
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.set(col.center.x, 0.02, col.center.z);
+    ring.userData.base = Math.max(col.width, col.depth) * 0.75;
+    this.highlight.add(ring);
+    this.rings.push(ring);
+  }
+
+  private addLabel(col: Column, text: string) {
+    const el = document.createElement("div");
+    el.className = "scene-label";
+    el.textContent = text;
+    const obj = new CSS2DObject(el);
+    obj.position.set(col.center.x, col.height + 0.35, col.center.z);
+    this.highlight.add(obj);
+  }
+
+  // ---------------------------------------------------------------- loop
+
+  private bindPicking() {
+    const el = this.renderer.domElement;
+    const ray = new Raycaster();
+    let down: { x: number; y: number } | null = null;
+    el.addEventListener("pointerdown", (e) => (down = { x: e.clientX, y: e.clientY }));
+    el.addEventListener("pointerup", (e) => {
+      if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6) return;
+      const r = el.getBoundingClientRect();
+      const ndc = new Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+      ray.setFromCamera(ndc, this.camera);
+      const hit = ray.intersectObject(this.hitMesh)[0];
+      const col = hit?.instanceId != null ? (this.hitOrder[hit.instanceId] ?? null) : null;
+      this.onColumnClick?.(col, { x: e.clientX - r.left, y: e.clientY - r.top });
+    });
+  }
+
+  private resize() {
+    const { clientWidth: w, clientHeight: h } = this.container;
+    if (!w || !h) return;
+    this.size = { w, h };
+    this.renderer.setSize(w, h);
+    this.labels.setSize(w, h);
+    this.updateProjection();
+  }
+
+  private updateProjection() {
+    const { w, h } = this.size;
+    const { right, bottom } = this.insets;
+    // A virtual frame wider/taller than the canvas, cropped so its centre is the visible area's centre.
+    const fw = w + right;
+    const fh = h + bottom;
+    this.camera.fov = (2 * Math.atan(Math.tan((BASE_FOV * Math.PI) / 360) * (fh / h)) * 180) / Math.PI;
+    this.camera.aspect = fw / fh;
+    if (right || bottom) this.camera.setViewOffset(fw, fh, right, bottom, w, h);
+    else this.camera.clearViewOffset();
+    this.camera.updateProjectionMatrix();
+    this.needsRender = true;
+  }
+
+  private tick() {
+    if (this.disposed) return;
+    this.timer.update();
+    const dt = this.timer.getDelta();
+    const moved = this.controls.update(dt);
+    const animating = this.pulse.length > 0 && !prefersReducedMotion();
+    if (animating) {
+      const t = this.timer.getElapsed();
+      for (const p of this.pulse) p.mat.opacity = p.base * (0.75 + 0.25 * Math.sin(t * 3));
+      for (const ring of this.rings) {
+        const k = (t * 0.6) % 1;
+        const s = ring.userData.base * (0.6 + k * 1.2);
+        ring.scale.set(s, s, s);
+        (ring.material as MeshBasicMaterial).opacity = 0.7 * (1 - k);
+      }
+    }
+    if (moved || animating || this.needsRender) {
+      this.renderer.render(this.scene, this.camera);
+      this.labels.render(this.scene, this.camera);
+      this.needsRender = false;
+    }
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.renderer.setAnimationLoop(null);
+    this.controls.dispose();
+    this.renderer.dispose();
+  }
+}

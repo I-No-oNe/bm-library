@@ -1,23 +1,20 @@
-"""Build books_catalog.json (used by index.html and browse.html) from the library Excel file.
+"""Mirror the library Excel file into the Supabase `books` table.
 
 Usage:
-    python build_books_catalog.py                    # uses EXCEL_PATH below
-    python build_books_catalog.py some_file.xlsx     # or pass the file name
+    uv run --with pandas --with openpyxl --with "psycopg[binary]" python scripts/sync_books.py [file.xlsx]
+
+Needs SUPABASE_DB_URL (a Postgres connection string). Without it, prints what it would write.
+Rows are upserted by id, only changed rows get a new updated_at, rows missing from the file are deleted.
 """
-import json
+import os
 import re
 import sys
 from pathlib import Path
 
 import pandas as pd
 
-EXCEL_PATH = Path("tblbooks2026.xlsx")  # Update to your Excel filename
+EXCEL_PATH = Path("data/tblbooks2026.xlsx")
 SHEET_NAME = "tblbooks"                 # Falls back to the first sheet if this name doesn't exist
-OUTPUT_JSON = Path("books_catalog.json")
-
-# Keep every non-empty Excel column under "raw" (for future use).
-# Set to False to make the file about half the size; no page reads "raw" today.
-INCLUDE_RAW = False
 
 # Dewey code: 3 digits (100-999), optionally followed by decimals.
 DEWEY_RE = re.compile(r"^([1-9]\d{2})(?:\.(\d{1,3}))?")
@@ -173,20 +170,42 @@ def main():
         if copies and copies > 1:
             entry["copies"] = copies
 
-        if INCLUDE_RAW:
-            entry["raw"] = {str(c): clean_str(row.get(c)) for c in df.columns if clean_str(row.get(c))}
-
         books.append(entry)
 
     link_bound_books(books)
     for b in books:
         b.pop("_vols", None)
         b.pop("_ibc", None)
+    print(f"Read {len(books)} books (skipped {skipped} rows without a Dewey code).")
 
-    # Keep the Excel's order within a code, so a host book comes before what's bound in it
-    books.sort(key=lambda b: (b["code"], int(b["id"]) if str(b.get("id", "")).isdigit() else 0))
-    OUTPUT_JSON.write_text(json.dumps(books, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    print(f"Saved {len(books)} books to '{OUTPUT_JSON}' (skipped {skipped} rows without a Dewey code).")
+    db_url = os.environ.get("SUPABASE_DB_URL")
+    if not db_url:
+        print("SUPABASE_DB_URL is not set: nothing written.")
+        return
+    write_books(db_url, books)
+
+
+COLUMNS = ["id", "code", "title", "author", "nickname", "contributors", "donors", "in_book",
+           "publisher", "city", "year", "notes", "vols", "copies", "parent", "alias"]
+
+
+def write_books(db_url: str, books: list[dict]) -> None:
+    import psycopg
+
+    cols = ", ".join(COLUMNS)
+    changed = " OR ".join(f"b.{c} IS DISTINCT FROM excluded.{c}" for c in COLUMNS[1:])
+    updates = ", ".join(f"{c} = excluded.{c}" for c in COLUMNS[1:])
+    with psycopg.connect(db_url) as conn, conn.cursor() as cur:
+        cur.execute("CREATE TEMP TABLE incoming (LIKE public.books INCLUDING DEFAULTS) ON COMMIT DROP")
+        with cur.copy(f"COPY incoming ({cols}) FROM STDIN") as copy:
+            for b in books:
+                copy.write_row([bool(b.get("alias")) if c == "alias" else b.get(c) for c in COLUMNS])
+        cur.execute(f"""
+            INSERT INTO public.books AS b ({cols}) SELECT {cols} FROM incoming
+            ON CONFLICT (id) DO UPDATE SET {updates}, updated_at = now() WHERE {changed}""")
+        upserted = cur.rowcount
+        cur.execute("DELETE FROM public.books b WHERE NOT EXISTS (SELECT 1 FROM incoming i WHERE i.id = b.id)")
+        print(f"Inserted or changed {upserted} rows, deleted {cur.rowcount}.")
 
 
 if __name__ == "__main__":
