@@ -18,7 +18,6 @@ import {
   Fog,
   Group,
   HemisphereLight,
-  InstancedBufferAttribute,
   InstancedMesh,
   Matrix4,
   Mesh,
@@ -27,6 +26,7 @@ import {
   Object3D,
   PCFShadowMap,
   PerspectiveCamera,
+  Plane,
   PlaneGeometry,
   PMREMGenerator,
   Quaternion,
@@ -58,6 +58,7 @@ CameraControls.install({
 });
 
 const S = 0.02; // metres per SVG unit
+const CHUNK = 6; // metres per culling cell of the merged case meshes
 const GAP = 0.34; // height of one shelf slot
 const PLINTH = 0.08;
 const BOARD = 0.022;
@@ -184,13 +185,10 @@ export class LibraryScene {
   private obstacles: { c: Vector3; hx: number; hz: number }[] = [];
   private tableSpots: Vector3[] = [];
   private floorMesh!: Mesh;
-  private bookCells: { center: Vector3; near: InstancedMesh; far: InstancedMesh }[] = [];
   private closed: { x: number; z: number }[][] = []; // closed areas' outlines, off the walking route
   private walk: { blocked: Uint8Array; cols: number; rows: number } | null = null;
   private routeMat = new MeshBasicMaterial({ color: "#ffb84a", toneMapped: false, transparent: true, opacity: 0.9 });
   private needsRender = true;
-  /** full pixel ratio, used at rest; frames in motion draw at 1x, a third of the pixels on phones */
-  private dpr = 1;
   private insets = { right: 0, bottom: 0 };
   private size = { w: 1, h: 1 };
   private disposed = false;
@@ -201,9 +199,11 @@ export class LibraryScene {
     shelvesFor: (col: string) => number,
   ) {
     const coarse = matchMedia("(pointer: coarse)").matches;
-    this.renderer = new WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
-    this.dpr = Math.min(devicePixelRatio, coarse ? 1.75 : 2);
-    this.renderer.setPixelRatio(this.dpr);
+    this.renderer = new WebGLRenderer({
+      antialias: !location.search.includes("aa=0") /* DBG */,
+      powerPreference: "high-performance",
+    });
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, coarse ? 1.75 : 2));
     this.renderer.outputColorSpace = SRGBColorSpace;
     this.renderer.toneMapping = ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.95;
@@ -225,13 +225,11 @@ export class LibraryScene {
     pmrem.dispose();
 
     this.controls = new CameraControls(this.camera, this.renderer.domElement);
-    // Pinch zooms towards the fingers and keeps going past the closest distance instead of stopping dead.
-    // The mouse wheel is handled in bindPicking: it zooms onto the exact surface under the cursor.
-    this.controls.dollyToCursor = true;
+    // Wheel and pinch zoom are handled in bindPicking (zoomAt), so both zoom onto what is under the pointer.
+    // Two fingers still pan.
     this.controls.mouseButtons.wheel = CameraControls.ACTION.NONE;
-    this.controls.infinityDolly = true;
-    this.controls.dollySpeed = 0.6;
-    this.controls.minDistance = 0.6;
+    this.controls.touches.two = CameraControls.ACTION.TOUCH_TRUCK;
+    this.controls.minDistance = 0.4;
     this.controls.maxDistance = 95;
     this.controls.maxPolarAngle = Math.PI * 0.46;
     this.controls.smoothTime = 0.55;
@@ -456,14 +454,24 @@ export class LibraryScene {
       [dark, mat({ color: "#1d1e22", roughness: 0.6 })],
       [white, mat({ color: "#ece8e0", roughness: 0.85 })],
     ] as const) {
-      if (!parts.length) continue;
-      // Extruded tops are non-indexed, boxes are indexed: merging needs one kind
-      const flat = parts.map((g) => (g.index ? g.toNonIndexed() : g));
-      const mesh = new Mesh(mergeGeometries(flat), material);
-      [...parts, ...flat].forEach((p) => p.dispose());
-      mesh.castShadow = parts !== tags && parts !== lips && parts !== labels;
-      mesh.receiveShadow = true;
-      this.scene.add(mesh);
+      // One mesh per 6 m cell: chunks off screen are culled, the rest drawn near to far
+      const cells = new Map<string, BufferGeometry[]>();
+      for (const g of parts) {
+        g.computeBoundingBox();
+        const c = g.boundingBox!.getCenter(new Vector3());
+        const key = `${Math.floor(c.x / CHUNK)},${Math.floor(c.z / CHUNK)}`;
+        // Extruded tops are non-indexed, boxes are indexed: merging needs one kind
+        const list = cells.get(key) ?? cells.set(key, []).get(key)!;
+        list.push(g.index ? g.toNonIndexed() : g);
+      }
+      for (const flat of cells.values()) {
+        const mesh = new Mesh(mergeGeometries(flat), material);
+        flat.forEach((p) => p.dispose());
+        mesh.castShadow = parts !== tags && parts !== lips && parts !== labels;
+        mesh.receiveShadow = true;
+        this.scene.add(mesh);
+      }
+      parts.forEach((p) => p.dispose());
     }
   }
 
@@ -569,9 +577,7 @@ export class LibraryScene {
       }
     }
 
-    // Books per 5 m floor cell, so cells off screen are skipped. Each cell has two meshes over the same
-    // instances: near, the five faces you can see, and far, only front and top (spines and tops are all
-    // that reads from a distance). tick() picks one by distance.
+    // Books per 5 m floor cell, so cells off screen are skipped
     const box = new BoxGeometry(1, 1, 1); // faces: +x, -x, +y, -y, +z, -z
     const faces = (keep: number[]) => {
       const g = box.clone();
@@ -580,8 +586,7 @@ export class LibraryScene {
       g.clearGroups();
       return g;
     };
-    const nearGeo = faces([0, 1, 2, 4]); // no back (against the case) or bottom (on the shelf)
-    const farGeo = faces([2, 4]);
+    const geo = faces([0, 1, 2, 4]); // no back (against the case) or bottom (on the shelf)
     box.dispose();
     const mat = new MeshStandardMaterial({ map: spineTexture(aniso), roughness: 0.78, metalness: 0.02 });
     const CELL = 5;
@@ -593,29 +598,14 @@ export class LibraryScene {
       else cells.set(key, [i]);
     });
     for (const ids of cells.values()) {
-      const m = new Float32Array(ids.length * 16);
-      const c = new Float32Array(ids.length * 3);
-      const center = new Vector3();
+      const mesh = new InstancedMesh(geo, mat, ids.length);
       ids.forEach((id, k) => {
-        matrices[id]!.toArray(m, k * 16);
-        colors[id]!.toArray(c, k * 3);
-        center.x += matrices[id]!.elements[12]! / ids.length;
-        center.z += matrices[id]!.elements[14]! / ids.length;
+        mesh.setMatrixAt(k, matrices[id]!);
+        mesh.setColorAt(k, colors[id]!);
       });
-      const at = new InstancedBufferAttribute(m, 16);
-      const tint = new InstancedBufferAttribute(c, 3);
-      const [near, far] = [nearGeo, farGeo].map((g) => {
-        const mesh = new InstancedMesh(g, mat, ids.length);
-        mesh.instanceMatrix = at;
-        mesh.instanceColor = tint;
-        mesh.castShadow = false;
-        mesh.receiveShadow = true;
-        mesh.computeBoundingSphere();
-        this.scene.add(mesh);
-        return mesh;
-      });
-      far!.visible = false;
-      this.bookCells.push({ center: center.setY(1), near: near!, far: far! });
+      mesh.receiveShadow = true;
+      mesh.computeBoundingSphere();
+      this.scene.add(mesh);
     }
   }
 
@@ -1351,34 +1341,69 @@ export class LibraryScene {
       this.onColumnClick?.(col, { x: e.clientX - r.left, y: e.clientY - r.top });
     });
 
-    // Wheel zoom: scale camera and orbit point about the surface point under the cursor, so that point
-    // stays exactly under the cursor however deep it is
+    // Zoom: scale camera and orbit point about a point on the pointer's ray, so that point stays exactly
+    // under the pointer. Shelves are zoomed onto directly; over the floor or the backdrop the point is held at
+    // shelf height, so zooming in goes towards the books instead of diving into the planks.
     const pos = new Vector3();
     const tgt = new Vector3();
+    const SHELF_Y = 1.1;
+    const shelfPlane = new Plane(new Vector3(0, 1, 0), -SHELF_Y);
+    const zoomAt = (x: number, y: number, f: number) => {
+      const r = el.getBoundingClientRect();
+      ray.setFromCamera(new Vector2(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1), this.camera);
+      const shelf = ray.intersectObject(this.hitMesh)[0];
+      const p =
+        shelf?.point ??
+        ray.ray.intersectPlane(shelfPlane, new Vector3()) ??
+        ray.ray.at(this.camera.position.distanceTo(this.controls.getTarget(tgt)), new Vector3());
+      this.controls.getPosition(pos, true);
+      this.controls.getTarget(tgt, true);
+      const d = pos.distanceTo(p);
+      // Clamp the step instead of dropping it, so the last turn always lands on the limit
+      const k = Math.min(Math.max(f, 0.5 / d), this.controls.maxDistance / Math.max(d, 1e-3));
+      if (Math.abs(k - 1) < 1e-4) return;
+      pos.sub(p).multiplyScalar(k).add(p);
+      tgt.sub(p).multiplyScalar(k).add(p);
+      if (pos.y < 0.2) return;
+      if (pos.distanceTo(tgt) < 0.4) tgt.sub(pos).setLength(0.4).add(pos); // keep an orbit radius
+      this.flyToken++; // a zoom takes over from any flight in progress
+      this.controls.smoothTime = 0.2;
+      void this.controls.setLookAt(pos.x, pos.y, pos.z, tgt.x, tgt.y, tgt.z, true);
+    };
     el.addEventListener(
       "wheel",
       (e) => {
         e.preventDefault();
-        const r = el.getBoundingClientRect();
-        ray.setFromCamera(
-          new Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1),
-          this.camera,
-        );
-        const hit = ray.intersectObjects([this.hitMesh, this.floorMesh])[0];
-        if (!hit) return;
-        const p = hit.point;
-        const f = Math.exp(e.deltaY * (e.deltaMode === 1 ? 0.06 : 0.0016));
-        this.controls.getPosition(pos, true).sub(p).multiplyScalar(f).add(p);
-        this.controls.getTarget(tgt, true).sub(p).multiplyScalar(f).add(p);
-        if (f < 1 && pos.distanceTo(p) < 0.5) return; // close enough to the surface
-        if (pos.y < 0.2 || pos.distanceTo(tgt) > this.controls.maxDistance) return;
-        if (pos.distanceTo(tgt) < 0.4) tgt.sub(pos).setLength(0.4).add(pos); // keep an orbit radius
-        this.flyToken++; // a wheel turn takes over from any flight in progress
-        this.controls.smoothTime = 0.2;
-        void this.controls.setLookAt(pos.x, pos.y, pos.z, tgt.x, tgt.y, tgt.z, true);
+        zoomAt(e.clientX, e.clientY, Math.exp(e.deltaY * (e.deltaMode === 1 ? 0.06 : 0.0016)));
       },
       { passive: false },
     );
+    // Pinch: zoom about the midpoint of the two fingers by the change in their spread
+    const touches = new Map<number, { x: number; y: number }>();
+    let spread = 0;
+    const pinch = () => {
+      const [a, b] = [...touches.values()];
+      return a && b ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y) } : null;
+    };
+    el.addEventListener("pointerdown", (e) => {
+      if (e.pointerType !== "touch") return;
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      spread = pinch()?.d ?? 0;
+    });
+    el.addEventListener("pointermove", (e) => {
+      if (!touches.has(e.pointerId)) return;
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const m = pinch();
+      if (!m || !spread || !m.d) return;
+      zoomAt(m.x, m.y, spread / m.d);
+      spread = m.d;
+    });
+    const lift = (e: PointerEvent) => {
+      touches.delete(e.pointerId);
+      spread = pinch()?.d ?? 0;
+    };
+    el.addEventListener("pointerup", lift);
+    el.addEventListener("pointercancel", lift);
   }
 
   private resize() {
@@ -1429,18 +1454,7 @@ export class LibraryScene {
       this.needsRender = true;
     }
     const animating = settling;
-    const ratio = moved ? Math.min(this.dpr, 1) : this.dpr;
-    if (this.renderer.getPixelRatio() !== ratio) {
-      this.renderer.setPixelRatio(ratio); // resizes the drawing buffer, so the frame must be redrawn
-      this.needsRender = true;
-    }
     if (moved || animating || this.needsRender) {
-      const eye = this.camera.position;
-      for (const cell of this.bookCells) {
-        const near = cell.center.distanceToSquared(eye) < 12 * 12;
-        cell.near.visible = near;
-        cell.far.visible = !near;
-      }
       this.renderer.render(this.scene, this.camera);
       this.labels.render(this.scene, this.camera);
       this.needsRender = false;
