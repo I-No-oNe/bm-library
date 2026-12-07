@@ -1,12 +1,15 @@
-"""Mirror the library Excel file into the Supabase `books` table.
+"""Publish the library Excel file as books.json in the public Supabase Storage bucket `catalog`.
 
 Usage:
-    uv run --with pandas --with openpyxl --with "psycopg[binary]" python scripts/sync_books.py [file.xlsx]
+    uv run --with pandas --with openpyxl python scripts/sync_books.py [file.xlsx]
 
-Needs SUPABASE_DB_URL (a Postgres connection string). Without it, prints what it would write.
-Rows are upserted by id, only changed rows get a new updated_at, rows missing from the file are deleted.
+Needs SUPABASE_SECRET_KEY (a sb_secret_ key). Without it, prints what it would write.
+The bucket is created (public, read-only to visitors) on first run.
 """
+import json
 import os
+import urllib.error
+import urllib.request
 import re
 import sys
 from pathlib import Path
@@ -151,7 +154,6 @@ def main():
 
         optional = {
             "contributors": "מחבר נוסף",     # additional author, shown as "מחבר נוסף: ..."
-            "donors": "תורמים",              # kept in the data, not shown on the site
             "in_book": "בתוך ספר",
             "publisher": "המוציא לאור",
             "city": "עיר ההוצאה לאור",
@@ -178,34 +180,39 @@ def main():
         b.pop("_ibc", None)
     print(f"Read {len(books)} books (skipped {skipped} rows without a Dewey code).")
 
-    db_url = os.environ.get("SUPABASE_DB_URL")
-    if not db_url:
-        print("SUPABASE_DB_URL is not set: nothing written.")
+    key = os.environ.get("SUPABASE_SECRET_KEY")
+    if not key:
+        print("SUPABASE_SECRET_KEY is not set: nothing written.")
         return
-    write_books(db_url, books)
+    body = json.dumps(books, ensure_ascii=False, separators=(",", ":")).encode()
+    upload(os.environ.get("SUPABASE_URL", SUPABASE_URL), key, body)
+    print(f"Uploaded {BUCKET}/{OBJECT} ({len(body) // 1024} KB).")
 
 
-COLUMNS = ["id", "code", "title", "author", "nickname", "contributors", "donors", "in_book",
-           "publisher", "city", "year", "notes", "vols", "copies", "parent", "alias"]
+SUPABASE_URL = "https://mucdqrhtmyzhwxrtushp.supabase.co"
+BUCKET, OBJECT = "catalog", "books.json"
 
 
-def write_books(db_url: str, books: list[dict]) -> None:
-    import psycopg
+def request(url: str, key: str, method: str, body: bytes, headers: dict[str, str]) -> int:
+    req = urllib.request.Request(url, data=body, method=method,
+                                 headers={"apikey": key, "Authorization": f"Bearer {key}", **headers})
+    try:
+        with urllib.request.urlopen(req) as res:
+            return res.status
+    except urllib.error.HTTPError as e:
+        if e.code == 409 or (e.code == 400 and b"already exists" in e.read()):
+            return 409
+        raise
 
-    cols = ", ".join(COLUMNS)
-    changed = " OR ".join(f"b.{c} IS DISTINCT FROM excluded.{c}" for c in COLUMNS[1:])
-    updates = ", ".join(f"{c} = excluded.{c}" for c in COLUMNS[1:])
-    with psycopg.connect(db_url) as conn, conn.cursor() as cur:
-        cur.execute("CREATE TEMP TABLE incoming (LIKE public.books INCLUDING DEFAULTS) ON COMMIT DROP")
-        with cur.copy(f"COPY incoming ({cols}) FROM STDIN") as copy:
-            for b in books:
-                copy.write_row([bool(b.get("alias")) if c == "alias" else b.get(c) for c in COLUMNS])
-        cur.execute(f"""
-            INSERT INTO public.books AS b ({cols}) SELECT {cols} FROM incoming
-            ON CONFLICT (id) DO UPDATE SET {updates}, updated_at = now() WHERE {changed}""")
-        upserted = cur.rowcount
-        cur.execute("DELETE FROM public.books b WHERE NOT EXISTS (SELECT 1 FROM incoming i WHERE i.id = b.id)")
-        print(f"Inserted or changed {upserted} rows, deleted {cur.rowcount}.")
+
+def upload(base: str, key: str, body: bytes) -> None:
+    bucket = json.dumps({"id": BUCKET, "name": BUCKET, "public": True}).encode()
+    request(f"{base}/storage/v1/bucket", key, "POST", bucket, {"Content-Type": "application/json"})
+    request(f"{base}/storage/v1/object/{BUCKET}/{OBJECT}", key, "POST", body, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "max-age=60",
+        "x-upsert": "true",
+    })
 
 
 if __name__ == "__main__":

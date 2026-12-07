@@ -1,13 +1,14 @@
 // Books and shelf ranges, cached in IndexedDB: a repeat visit starts instantly from the cache and
-// then checks Supabase for changes (stale-while-revalidate).
+// then checks Supabase for changes (stale-while-revalidate). Books are one JSON file in Supabase
+// Storage (written by scripts/sync_books.py); shelf ranges are rows in shelf_submissions.
 
 import type { RawBook } from "./types";
 import type { ShelfConfig, Submission } from "./shelves";
 import { cacheGet, cacheSet } from "./cache";
+import { SUPABASE_URL } from "../config";
 import { countRows, fetchAll, fetchJson } from "./rest";
 
-const BOOK_FIELDS =
-  "id,code,title,author,nickname,contributors,in_book,publisher,city,year,notes,vols,copies,parent,alias";
+const BOOKS_URL = `${SUPABASE_URL}/storage/v1/object/public/catalog/books.json`;
 const SHELF_FIELDS = "id,column_id,shelf_num,status,start_code,start_vol,end_code,end_vol,created_at";
 
 interface Cached<T> {
@@ -45,10 +46,18 @@ async function syncTable<T>(
   void cacheSet(key, { version, rows } satisfies Cached<T>);
 }
 
-export function syncBooks(onRows: (rows: RawBook[], fresh: boolean) => void) {
-  return syncTable<RawBook>("books", BOOK_FIELDS, "code.asc,id.asc", "updated_at", (rows, fresh) =>
-    onRows(rows.map(compact), fresh),
-  );
+export async function syncBooks(onRows: (rows: RawBook[], fresh: boolean) => void): Promise<void> {
+  const key = "file:books";
+  const cached = await cacheGet<Cached<RawBook>>(key);
+  if (cached) onRows(cached.rows, false);
+  // no-cache: the browser revalidates with the ETag, so an unchanged file costs a 304.
+  const res = await fetch(BOOKS_URL, { cache: "no-cache" });
+  if (!res.ok) throw new Error(`books.json: ${res.status}`);
+  const version = res.headers.get("etag") ?? "";
+  if (cached && version && cached.version === version) return;
+  const rows = (await res.json()) as RawBook[];
+  onRows(rows, true);
+  void cacheSet(key, { version, rows } satisfies Cached<RawBook>);
 }
 
 export function syncShelves(onRows: (rows: Submission[], fresh: boolean) => void) {
@@ -61,11 +70,4 @@ export async function loadShelfConfig(): Promise<ShelfConfig> {
   });
   if (!res.ok) throw new Error(`shelf_config.json: ${res.status}`);
   return res.json() as Promise<ShelfConfig>;
-}
-
-// Drop nulls so rows look like the catalog the rest of the code expects.
-function compact(row: RawBook): RawBook {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(row)) if (v != null && v !== false && v !== "") out[k] = v;
-  return out as unknown as RawBook;
 }
