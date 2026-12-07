@@ -322,11 +322,19 @@ function showColumnTip(col: { id: string } | null, at: { x: number; y: number })
         : `<span class="muted">${r.status === "empty" ? "ריק" : "לא מקוטלג"}</span>`;
     return `<li><span>מדף ${i + 1}</span>${text}</li>`;
   }).join("");
-  colTip.innerHTML = `<strong>עמודה <bdi dir="ltr">${escapeHtml(colName(col.id))}</bdi></strong><ul>${rows}</ul>`;
-  colTip.style.left = `${Math.min(at.x, innerWidth - 240)}px`;
-  colTip.style.top = `${Math.max(at.y - 12, 12)}px`;
+  colTip.innerHTML = `<div class="col-tip-head"><strong>עמודה <bdi dir="ltr">${escapeHtml(colName(col.id))}</bdi></strong>
+    <button type="button" class="icon-btn" data-close aria-label="סגירה"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg></button></div>
+    <ul>${rows}</ul>`;
   colTip.hidden = false;
+  // Above the tap point, kept inside the screen
+  const { offsetWidth: w, offsetHeight: h } = colTip;
+  colTip.style.left = `${Math.max(12, Math.min(at.x - w / 2, innerWidth - w - 12))}px`;
+  colTip.style.top = `${Math.max(12, at.y - h - 12)}px`;
 }
+
+colTip.addEventListener("click", (ev) => {
+  if ((ev.target as Element).closest("[data-close]")) colTip.hidden = true;
+});
 
 async function startScene() {
   const host = $("scene");

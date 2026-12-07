@@ -26,9 +26,13 @@ body {
   position: absolute;
   inset: 0;
   pointer-events: none;
+  direction: ltr; /* CSS2DRenderer places labels from the left edge */
 }
 
 .scene-label {
+  left: 0;
+  top: 0;
+  direction: rtl;
   font: 700 14px/1 var(--font);
   color: var(--gold-ink);
   background: var(--gold);
@@ -107,15 +111,28 @@ body {
   border: 1px solid var(--line-strong);
   backdrop-filter: blur(18px);
   box-shadow: var(--shadow);
-  transform: translate(0, -100%);
   animation: pop 0.22s var(--ease) both;
-  pointer-events: none;
+}
+
+.col-tip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: -4px -6px 6px 0;
 }
 
 .col-tip strong {
-  display: block;
-  margin-bottom: 6px;
   color: var(--gold);
+}
+
+.col-tip .icon-btn {
+  width: 32px;
+  height: 32px;
+}
+
+.col-tip .icon-btn svg {
+  width: 16px;
+  height: 16px;
 }
 
 .col-tip ul {
