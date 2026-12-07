@@ -7,6 +7,7 @@ import {
   AdditiveBlending,
   Box3,
   BoxGeometry,
+  CircleGeometry,
   BufferGeometry,
   CanvasTexture,
   Color,
@@ -47,7 +48,7 @@ import CameraControls from "camera-controls";
 import { CSS2DObject, CSS2DRenderer } from "three/addons/renderers/CSS2DRenderer.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
-import { circleCenter } from "./geometry";
+import { circleCenter, findPath } from "./geometry";
 import type { Plan } from "./plan";
 import { backdropTexture, plankTexture, rng, spineTexture, woodTexture } from "./textures";
 
@@ -163,6 +164,12 @@ export class LibraryScene {
   /** Round cases: the centre and radius of the arc each one stands on. */
   /** Round cases: ring centre, radius, aisle side (1 outward, -1 inward) and how far in their closed body reaches. */
   private arcs = new Map<string, Arc>();
+  /** Middle of the entrance door, the hall towards -z; the reception desk and walls by it block the way */
+  private entrance: Vector3 | null = null;
+  private obstacles: { c: Vector3; hx: number; hz: number }[] = [];
+  private tableSpots: Vector3[] = [];
+  private walk: { blocked: Uint8Array; cols: number; rows: number } | null = null;
+  private routeMat = new MeshBasicMaterial({ color: "#ffb84a", toneMapped: false, transparent: true, opacity: 0.9 });
   private needsRender = true;
   private insets = { right: 0, bottom: 0 };
   private size = { w: 1, h: 1 };
@@ -300,7 +307,9 @@ export class LibraryScene {
       });
     }
     for (const col of this.columns.values()) col.front.copy(this.frontOf(col));
-    floorMat.aoMap = this.contactShadows(w, d, this.buildTables());
+    this.tableSpots = this.buildTables();
+    floorMat.aoMap = this.contactShadows(w, d, this.tableSpots);
+    if (plan.entrance) this.entrance = toWorld(plan.entrance.x, plan.entrance.y);
 
     for (const [col, arc] of this.ringArcs()) {
       this.arcs.set(col.id, arc);
@@ -345,6 +354,8 @@ export class LibraryScene {
     const backs: BufferGeometry[] = []; // centre panels, in shade behind the books
     const accent: BufferGeometry[] = []; // grey-blue tops and end-panel stripes of the round cases
     const tags: BufferGeometry[] = []; // orange label strips on the aisle shelves
+    const lips: BufferGeometry[] = []; // green shelf-edge strips of the round cases
+    const labels: BufferGeometry[] = []; // their small blue shelf labels
     const box = (
       to: BufferGeometry[],
       sx: number,
@@ -360,7 +371,7 @@ export class LibraryScene {
     for (const col of this.columns.values()) {
       const arc = this.arcs.get(col.id);
       if (arc) {
-        this.curvedCase(col, arc, ends.get(col.id) ?? [], { wood, backs, accent });
+        this.curvedCase(col, arc, ends.get(col.id) ?? [], { wood, backs, accent, lips, labels });
         continue;
       }
       const m = this.placement(col);
@@ -379,6 +390,9 @@ export class LibraryScene {
       }
     }
     accent.push(...this.roundTops());
+    const dark: BufferGeometry[] = [];
+    const white: BufferGeometry[] = [];
+    if (this.entrance) this.buildEntrance(this.entrance, { wood, accent, dark, white });
     const mat = (o: ConstructorParameters<typeof MeshStandardMaterial>[0]) => new MeshStandardMaterial(o);
     const woodMap = woodTexture(aniso);
     for (const [parts, material] of [
@@ -386,13 +400,17 @@ export class LibraryScene {
       [backs, mat({ map: woodMap, color: "#8a7a68", roughness: 0.6, envMapIntensity: 0.5 })],
       [accent, mat({ color: ACCENT, roughness: 0.5 })],
       [tags, mat({ color: "#d9672a", roughness: 0.7 })],
+      [lips, mat({ color: "#3c9a4c", roughness: 0.6 })],
+      [labels, mat({ color: "#2d6fd2", roughness: 0.5 })],
+      [dark, mat({ color: "#1d1e22", roughness: 0.6 })],
+      [white, mat({ color: "#ece8e0", roughness: 0.85 })],
     ] as const) {
       if (!parts.length) continue;
       // Extruded tops are non-indexed, boxes are indexed: merging needs one kind
       const flat = parts.map((g) => (g.index ? g.toNonIndexed() : g));
       const mesh = new Mesh(mergeGeometries(flat), material);
       [...parts, ...flat].forEach((p) => p.dispose());
-      mesh.castShadow = parts !== tags;
+      mesh.castShadow = parts !== tags && parts !== lips && parts !== labels;
       mesh.receiveShadow = true;
       this.scene.add(mesh);
     }
@@ -450,8 +468,30 @@ export class LibraryScene {
             }
             if (rand() < 0.05) x += 0.02 + rand() * 0.08; // a gap where books were taken out
           }
+          // Free space at the end of a row: sometimes a few volumes lie flat in a stack
+          const room = inner / 2 - x;
+          if (room > 0.32 && rand() < 0.3) {
+            const len = 0.24 + rand() * 0.04;
+            const dd = Math.min(rowDepth, 0.17 + rand() * 0.06);
+            let y = base;
+            for (let i = 0, n = 2 + Math.floor(rand() * 3); i < n; i++) {
+              const t = 0.03 + rand() * 0.03;
+              const l = len - rand() * 0.03;
+              tmp.position.set(
+                x + 0.02 + l / 2 + (rand() - 0.5) * 0.015,
+                y + t / 2,
+                side * (col.depth / 2 - 0.012 - dd / 2),
+              );
+              tmp.rotation.set(0, 0, 0);
+              tmp.scale.set(l, t, dd);
+              tmp.updateMatrix();
+              matrices.push(place(tmp));
+              colors.push(SEFORIM[Math.floor(rand() * SEFORIM.length)]!.clone());
+              y += t;
+            }
+          }
           // The last book leans into the free space when there is room for it
-          if (x < inner / 2 - 0.12 && rand() < 0.2) {
+          else if (x < inner / 2 - 0.12 && rand() < 0.2) {
             const t = 0.03 + rand() * 0.02;
             const h = Math.min(maxH, 0.21 + rand() * 0.06);
             const dd = Math.min(rowDepth, 0.17 + rand() * 0.06);
@@ -514,7 +554,7 @@ export class LibraryScene {
     col: Column,
     { c, r, face, reach }: Arc,
     ends: (-1 | 1)[],
-    to: { wood: BufferGeometry[]; backs: BufferGeometry[]; accent: BufferGeometry[] },
+    to: Record<"wood" | "backs" | "accent" | "lips" | "labels", BufferGeometry[]>,
   ) {
     const phi = Math.atan2(col.center.z - c.z, col.center.x - c.x);
     const half = col.width / 2 / r;
@@ -542,7 +582,15 @@ export class LibraryScene {
     // Kick plate set back from the aisle, grey like the library's
     to.accent.push(sector(face > 0 ? r0 : r0 + 0.04, face > 0 ? r1 - 0.04 : r1, a0 + dBoard, a1 - dBoard, 0, PLINTH));
     for (let k = 0; k < col.shelves; k++) {
-      to.wood.push(sector(r0 + 0.005, r1 - 0.005, a0 + dBoard, a1 - dBoard, PLINTH + k * col.gap, BOARD));
+      const y = PLINTH + k * col.gap;
+      to.wood.push(sector(r0 + 0.005, r1 - 0.005, a0 + dBoard, a1 - dBoard, y, BOARD));
+      // Green strip on the aisle edge, with a blue label in the middle, as in the library
+      const edge = face > 0 ? r1 - 0.005 : r0 + 0.005;
+      to.lips.push(sector(edge - 0.002, edge + 0.002, a0 + dBoard, a1 - dBoard, y - 0.002, BOARD + 0.004));
+      const tag = 0.025 / r;
+      to.labels.push(
+        sector(edge + face * 0.002 - 0.0015, edge + face * 0.002 + 0.0015, phi - tag, phi + tag, y + 0.002, 0.014),
+      );
     }
     for (const side of ends) {
       const a = side < 0 ? a0 : a1;
@@ -628,6 +676,133 @@ export class LibraryScene {
       tops.push(arcSlab(c.x, c.z, ra, rb, mid + Math.min(...rel) - pad, mid + Math.max(...rel) + pad, H, TOP));
     }
     return tops;
+  }
+
+  /**
+   * The way in, as in the video: a door in a short wall, and on the left as you enter the reception
+   * desk (tall maple front with grey stripes, a low work top behind it with a computer and a chair).
+   */
+  private buildEntrance(e: Vector3, to: Record<"wood" | "accent" | "dark" | "white", BufferGeometry[]>) {
+    const box = (list: BufferGeometry[], sx: number, sy: number, sz: number, x: number, y: number, z: number) =>
+      list.push(new BoxGeometry(sx, sy, sz).translate(e.x + x, y, e.z + z));
+    // ponytail: wall spans fitted to this plan (left cases to the cases on the closed area's edge)
+    const left = 1.9;
+    const right = 1.75;
+    const half = 0.5; // door opening
+    box(to.white, left - half, WALL_H, 0.12, -(left + half) / 2, WALL_H / 2, 0);
+    box(to.white, right - half, WALL_H, 0.12, (right + half) / 2, WALL_H / 2, 0);
+    for (const x of [-half, half]) box(to.wood, 0.06, WALL_H + 0.02, 0.16, x, (WALL_H + 0.02) / 2, 0); // jambs
+    // Maple door leaf standing open into the lobby, with its narrow glass strip
+    box(to.wood, 0.04, WALL_H, 0.9, -half + 0.03, WALL_H / 2, 0.08 + 0.45);
+    box(to.dark, 0.044, WALL_H * 0.7, 0.1, -half + 0.03, WALL_H * 0.5, 0.08 + 0.78);
+    box(to.dark, 1.1, 0.008, 0.7, 0, 0.004, -0.5); // door mat
+    this.obstacles.push(
+      { c: e.clone().setX(e.x - (left + half) / 2), hx: (left - half) / 2, hz: 0.06 },
+      { c: e.clone().setX(e.x + (right + half) / 2), hx: (right - half) / 2, hz: 0.06 },
+    );
+
+    // Reception desk: long side along the walk in, its front towards the entrance path (+x)
+    const d = new Vector3(e.x - 0.55, 0, e.z - 1.6);
+    const at = (list: BufferGeometry[], sx: number, sy: number, sz: number, x: number, y: number, z: number) =>
+      box(list, sx, sy, sz, d.x - e.x + x, y, d.z - e.z + z);
+    const L = 1.6;
+    at(to.wood, 0.04, 1.08, L, 0.29, 0.54, 0); // tall front
+    for (const y of [0.32, 0.52, 0.72]) at(to.accent, 0.006, 0.035, L - 0.12, 0.313, y, 0);
+    at(to.wood, 0.22, 0.03, L + 0.04, 0.22, 1.095, 0); // ledge on top of the front
+    at(to.wood, 0.6, 0.03, L, 0, 0.74, 0); // work top
+    for (const z of [-1, 1]) at(to.wood, 0.6, 0.74, 0.03, 0, 0.37, z * (L / 2 - 0.015));
+    at(to.dark, 0.03, 0.3, 0.5, 0.12, 0.98, 0.2); // monitor
+    at(to.dark, 0.02, 0.2, 0.05, 0.13, 0.84, 0.2);
+    at(to.dark, 0.16, 0.015, 0.42, -0.08, 0.763, 0.2); // keyboard
+    // Black office chair behind the desk
+    at(to.dark, 0.44, 0.05, 0.44, -0.55, 0.47, 0.15);
+    at(to.dark, 0.04, 0.42, 0.42, -0.76, 0.74, 0.15);
+    for (const [x, z] of [
+      [-0.35, -0.05],
+      [-0.75, -0.05],
+      [-0.35, 0.35],
+      [-0.75, 0.35],
+    ] as const)
+      at(to.dark, 0.025, 0.45, 0.025, x, 0.225, z);
+    this.obstacles.push({ c: d.clone().setX(d.x - 0.25), hx: 0.6, hz: L / 2 });
+
+    const el = document.createElement("div");
+    el.className = "scene-label scene-label-entry";
+    el.textContent = "כניסה";
+    const tag = new CSS2DObject(el);
+    tag.position.set(e.x, WALL_H + 0.5, e.z);
+    this.scene.add(tag);
+  }
+
+  /** Walkable floor at 20 cm cells: cases, tables, the desk and walls are in the way. */
+  private walkGrid() {
+    if (this.walk) return this.walk;
+    const CELL = 0.2;
+    const { min, max } = this.floorBox;
+    const cols = Math.ceil((max.x - min.x) / CELL);
+    const rows = Math.ceil((max.z - min.z) / CELL);
+    const blocked = new Uint8Array(cols * rows);
+    const p = new Vector3();
+    for (let j = 0; j < rows; j++)
+      for (let i = 0; i < cols; i++) {
+        p.set(min.x + (i + 0.5) * CELL, 0, min.z + (j + 0.5) * CELL);
+        const hit =
+          [...this.columns.values()].some((col) => {
+            const dx = p.x - col.center.x;
+            const dz = p.z - col.center.z;
+            const lx = dx * Math.cos(col.angle) - dz * Math.sin(col.angle);
+            const lz = dx * Math.sin(col.angle) + dz * Math.cos(col.angle);
+            return Math.abs(lx) < col.width / 2 + 0.25 && Math.abs(lz) < col.depth / 2 + 0.25;
+          }) ||
+          this.tableSpots.some((t) => Math.hypot(p.x - t.x, p.z - t.z) < 1.2) ||
+          this.obstacles.some((o) => Math.abs(p.x - o.c.x) < o.hx + 0.2 && Math.abs(p.z - o.c.z) < o.hz + 0.2);
+        if (hit) blocked[j * cols + i] = 1;
+      }
+    this.walk = { blocked, cols, rows };
+    return this.walk;
+  }
+
+  /** Amber dots on the floor from the entrance to the aisle in front of the case. */
+  private addRoute(col: Column) {
+    if (!this.entrance) return;
+    const CELL = 0.2;
+    const { min } = this.floorBox;
+    const { blocked, cols, rows } = this.walkGrid();
+    const cell = (v: Vector3): [number, number] => [
+      Math.min(cols - 1, Math.max(0, Math.floor((v.x - min.x) / CELL))),
+      Math.min(rows - 1, Math.max(0, Math.floor((v.z - min.z) / CELL))),
+    ];
+    // Nearest walkable cell, searching outward ring by ring
+    const near = ([i, j]: [number, number]): [number, number] | null => {
+      for (let r = 0; r < 12; r++)
+        for (let di = -r; di <= r; di++)
+          for (let dj = -r; dj <= r; dj++) {
+            if (Math.max(Math.abs(di), Math.abs(dj)) !== r) continue;
+            const a = i + di;
+            const b = j + dj;
+            if (a >= 0 && b >= 0 && a < cols && b < rows && !blocked[b * cols + a]) return [a, b];
+          }
+      return null;
+    };
+    const start = near(cell(this.entrance.clone().setZ(this.entrance.z - 0.45)));
+    const goal = near(cell(col.center.clone().addScaledVector(col.front, col.depth / 2 + 0.5)));
+    const path = start && goal && findPath(blocked, cols, rows, start, goal);
+    if (!path) return;
+    const pts = [
+      this.entrance.clone(),
+      ...path.map(([i, j]) => new Vector3(min.x + (i + 0.5) * CELL, 0, min.z + (j + 0.5) * CELL)),
+    ];
+    const dots: Vector3[] = [];
+    for (let k = 1; k < pts.length; k++) {
+      const a = pts[k - 1]!;
+      const b = pts[k]!;
+      const len = a.distanceTo(b);
+      for (let t = dots.length ? 0.3 : 0.25; t < len; t += 0.3) dots.push(a.clone().lerp(b, t / len));
+    }
+    const mesh = new InstancedMesh(new CircleGeometry(0.06, 16).rotateX(-Math.PI / 2), this.routeMat, dots.length);
+    const m = new Matrix4();
+    dots.forEach((p, k) => mesh.setMatrixAt(k, m.makeTranslation(p.x, 0.016, p.z)));
+    this.highlight.add(mesh);
   }
 
   /** A round table with black office chairs in the middle of each round reading area. */
@@ -788,6 +963,7 @@ export class LibraryScene {
     for (const col of cols) this.addBeacon(col, 0.4 / Math.sqrt(cols.length));
     this.focusedAt = this.timer.getElapsed();
     this.addLabel(cols[0]!, label);
+    this.addRoute(cols[0]!);
 
     const animate = !prefersReducedMotion();
     if (cols.length === 1) {

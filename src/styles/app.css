@@ -898,3 +898,12 @@ body {
     font-size: 23px;
   }
 }
+
+.scene-label-entry {
+  font-size: 12px;
+  padding: 6px 10px;
+  color: #f4f1ea;
+  background: rgba(20, 22, 27, 0.78);
+  box-shadow: none;
+  animation: none;
+}
