@@ -122,7 +122,8 @@ export function findPath(
   const idx = (i: number, j: number) => j * cols + i;
   const free = (i: number, j: number) => i >= 0 && j >= 0 && i < cols && j < rows && !blocked[idx(i, j)];
   const h = (i: number, j: number) => Math.hypot(i - goal[0], j - goal[1]);
-  const g = new Float32Array(cols * rows).fill(Infinity);
+  const g = new Float64Array(cols * rows).fill(Infinity); // Float32 rounding re-opens nodes forever
+  const done = new Uint8Array(cols * rows);
   const from = new Int32Array(cols * rows).fill(-1);
   const heap: [number, number][] = []; // [f, cell], binary min-heap
   const push = (f: number, c: number) => {
@@ -156,6 +157,8 @@ export function findPath(
   while (heap.length) {
     const c = pop();
     if (c === t) break;
+    if (done[c]) continue; // stale heap entry
+    done[c] = 1;
     const ci = c % cols;
     const cj = (c - ci) / cols;
     for (let di = -1; di <= 1; di++)

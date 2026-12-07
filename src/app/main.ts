@@ -386,4 +386,7 @@ setMode(state.mode);
 void runSearch();
 if (import.meta.env.PROD && "serviceWorker" in navigator) {
   addEventListener("load", () => void navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`));
+  // A new deploy's worker takes over: reload once so the page and its files match
+  if (navigator.serviceWorker.controller)
+    navigator.serviceWorker.addEventListener("controllerchange", () => location.reload(), { once: true });
 }

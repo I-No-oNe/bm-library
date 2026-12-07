@@ -176,10 +176,11 @@ export class LibraryScene {
   /** Round cases: the centre and radius of the arc each one stands on. */
   /** Round cases: ring centre, radius, aisle side (1 outward, -1 inward) and how far in their closed body reaches. */
   private arcs = new Map<string, Arc>();
-  /** Middle of the entrance door, the hall towards -z; the reception desk and walls by it block the way */
-  private entrance: { at: Vector3; left: number; right: number } | null = null;
+  /** Middle of the entrance door and the way in; the reception desk and pillar by it block the walk */
+  private entrance: { at: Vector3; dir: Vector3 } | null = null;
   private obstacles: { c: Vector3; hx: number; hz: number }[] = [];
   private tableSpots: Vector3[] = [];
+  private closed: { x: number; z: number }[][] = []; // closed areas' outlines, off the walking route
   private walk: { blocked: Uint8Array; cols: number; rows: number } | null = null;
   private routeMat = new MeshBasicMaterial({ color: "#ffb84a", toneMapped: false, transparent: true, opacity: 0.9 });
   private needsRender = true;
@@ -285,8 +286,16 @@ export class LibraryScene {
     add(extrude(plan.plinths, 0.05), new MeshStandardMaterial({ color: "#9aa0a8", roughness: 0.6 }));
     // Closed areas hold cases too: a flat grey floor zone, not walls that would swallow them
     add(extrude(plan.blocks, 0.012), new MeshStandardMaterial({ color: "#a9a59e", roughness: 0.8 }), false);
+    this.closed = plan.blocks.map((b) =>
+      b.getPoints(4).map((p) => ({ x: (p.x - plan.width / 2) * S, z: (p.y - plan.height / 2) * S })),
+    );
 
-    // Outer walls, cut at the same height
+    if (plan.entrance) {
+      const { x, y, dx, dy } = plan.entrance;
+      this.entrance = { at: toWorld(x, y), dir: new Vector3(dx, 0, dy).normalize() };
+    }
+
+    // Outer walls, cut at the same height; the one with the entrance gets a door opening
     const wallMat = new MeshStandardMaterial({ color: "#ece8e0", roughness: 0.85 });
     const T = 0.24;
     for (const [sx, sz, px, pz] of [
@@ -295,10 +304,24 @@ export class LibraryScene {
       [T, d, -w / 2 - T / 2, 0],
       [T, d, w / 2 + T / 2, 0],
     ] as const) {
-      const wall = new Mesh(new BoxGeometry(sx, WALL_H, sz), wallMat);
-      wall.position.set(px, WALL_H / 2, pz);
-      wall.castShadow = wall.receiveShadow = true;
-      this.scene.add(wall);
+      const e = this.entrance?.at;
+      const alongX = sx > sz;
+      const onWall = !!e && (alongX ? Math.abs(e.z - pz) : Math.abs(e.x - px)) < T + 0.05;
+      const len = alongX ? sx : sz;
+      const mid = alongX ? px : pz;
+      const door = e ? (alongX ? e.x : e.z) : 0;
+      const spans: [number, number][] = onWall
+        ? [
+            [mid - len / 2, door - 0.5],
+            [door + 0.5, mid + len / 2],
+          ]
+        : [[mid - len / 2, mid + len / 2]];
+      for (const [a, b] of spans) {
+        const wall = new Mesh(new BoxGeometry(alongX ? b - a : sx, WALL_H, alongX ? sz : b - a), wallMat);
+        wall.position.set(alongX ? (a + b) / 2 : px, WALL_H / 2, alongX ? pz : (a + b) / 2);
+        wall.castShadow = wall.receiveShadow = true;
+        this.scene.add(wall);
+      }
     }
 
     // Columns. The round reading areas (D–G) get one common height, whatever their shelf count.
@@ -321,10 +344,6 @@ export class LibraryScene {
     for (const col of this.columns.values()) col.front.copy(this.frontOf(col));
     this.tableSpots = this.buildTables();
     floorMat.aoMap = this.contactShadows(w, d, this.tableSpots);
-    if (plan.entrance) {
-      const { x, y, wall } = plan.entrance;
-      this.entrance = { at: toWorld(x, y), left: (x - wall[0]) * S, right: (wall[1] - x) * S };
-    }
 
     for (const [col, arc] of this.ringArcs()) {
       this.arcs.set(col.id, arc);
@@ -460,7 +479,7 @@ export class LibraryScene {
         const maxH = col.gap - BOARD - 0.025;
         for (const side of arc ? [arc.face] : [1, -1]) {
           const tall = rand() < 0.3; // some shelves hold folio volumes (Shas, Rambam)
-          const fill = rand() < 0.08 ? 0.15 + rand() * 0.2 : 0.55 + rand() * 0.42; // a few shelves stand almost empty
+          const fill = rand() < 0.03 ? 0.3 + rand() * 0.2 : 0.82 + rand() * 0.17; // shelves are full, as in the library
           const end = -inner / 2 + inner * fill;
           let x = -inner / 2 + rand() * 0.03;
           while (x < end) {
@@ -481,7 +500,8 @@ export class LibraryScene {
               colors.push(run > 1 ? color.clone().offsetHSL(0, 0, (rand() - 0.5) * 0.015) : color);
               x += t + 0.0012;
             }
-            if (rand() < 0.05) x += 0.02 + rand() * 0.08; // a gap where books were taken out
+            if (x + t >= Math.min(end, inner / 2)) break; // the last volume does not fit
+            if (rand() < 0.02) x += 0.02 + rand() * 0.05; // a gap where books were taken out
           }
           // Free space at the end of a row: sometimes a few volumes lie flat in a stack
           const room = inner / 2 - x;
@@ -623,7 +643,9 @@ export class LibraryScene {
       to.wood.push(radial(a, ra, rb, 0, H, 0.03, out));
       const inset = (rb - ra) * 0.07;
       for (let i = 1; i <= 4; i++)
-        to.accent.push(radial(a, ra + inset, rb - inset, (H * i) / 5, 0.022, 0.004, out + side * 0.017));
+        for (const f of [1, -1])
+          // stripes on both faces
+          to.accent.push(radial(a, ra + inset, rb - inset, (H * i) / 5, 0.022, 0.004, out + f * side * 0.017));
     }
   }
 
@@ -713,33 +735,37 @@ export class LibraryScene {
    * desk (tall maple front with grey stripes, a low work top behind it with a computer and a chair).
    */
   private buildEntrance(
-    { at: e, left, right }: { at: Vector3; left: number; right: number },
+    { at: e, dir }: { at: Vector3; dir: Vector3 },
     to: Record<"wood" | "accent" | "dark" | "white", BufferGeometry[]>,
   ) {
-    const box = (list: BufferGeometry[], sx: number, sy: number, sz: number, x: number, y: number, z: number) =>
-      list.push(new BoxGeometry(sx, sy, sz).translate(e.x + x, y, e.z + z));
+    // Local frame: x to the right of the way in, z back towards the door (so -z is walking in)
+    const yaw = Math.atan2(-dir.x, -dir.z);
+    const right = new Vector3(-dir.z, 0, dir.x);
+    const world = (x: number, z: number) => e.clone().addScaledVector(right, x).addScaledVector(dir, -z);
+    const box = (list: BufferGeometry[], sx: number, sy: number, sz: number, x: number, y: number, z: number) => {
+      const p = world(x, z);
+      list.push(new BoxGeometry(sx, sy, sz).rotateY(yaw).translate(p.x, y, p.z));
+    };
+    // Footprint for the walking route (the frame only ever turns in quarter turns)
+    const block = (x: number, z: number, hx: number, hz: number) => {
+      const turned = Math.abs(dir.x) > Math.abs(dir.z);
+      this.obstacles.push({ c: world(x, z), hx: turned ? hz : hx, hz: turned ? hx : hz });
+    };
     const half = 0.5; // door opening
-    box(to.white, left - half, WALL_H, 0.12, -(left + half) / 2, WALL_H / 2, 0);
-    box(to.white, right - half, WALL_H, 0.12, (right + half) / 2, WALL_H / 2, 0);
-    for (const x of [-half, half]) box(to.wood, 0.06, WALL_H + 0.02, 0.16, x, (WALL_H + 0.02) / 2, 0); // jambs
-    // Maple door leaf standing open towards the corridor, with its narrow glass strip
-    box(to.wood, 0.04, WALL_H, 0.9, -half + 0.03, WALL_H / 2, 0.08 + 0.45);
-    box(to.dark, 0.044, WALL_H * 0.7, 0.1, -half + 0.03, WALL_H * 0.5, 0.08 + 0.78);
-    box(to.dark, 1.1, 0.008, 0.7, 0, 0.004, -0.5); // door mat
-    this.obstacles.push(
-      { c: e.clone().setX(e.x - (left + half) / 2), hx: (left - half) / 2, hz: 0.06 },
-      { c: e.clone().setX(e.x + (right + half) / 2), hx: (right - half) / 2, hz: 0.06 },
-    );
+    for (const x of [-half, half]) box(to.wood, 0.06, WALL_H + 0.02, 0.3, x, (WALL_H + 0.02) / 2, 0); // jambs
+    // Maple door leaf standing open against the wall, with its narrow glass strip
+    box(to.wood, 0.04, WALL_H, 0.9, -half + 0.03, WALL_H / 2, -0.6);
+    box(to.dark, 0.044, WALL_H * 0.7, 0.1, -half + 0.03, WALL_H * 0.5, -0.93);
+    box(to.dark, 1.1, 0.008, 0.7, 0, 0.004, -0.55); // door mat
 
-    // White pillar the desk stands by
-    box(to.white, 0.45, WALL_H, 0.45, 0.45, WALL_H / 2, -3);
-    this.obstacles.push({ c: new Vector3(e.x + 0.45, 0, e.z - 3), hx: 0.23, hz: 0.23 });
-
-    // Reception desk ahead on the left, its striped front facing the door (+z).
-    // Desk-local x runs from the work side to the front (world +z), local z along its length (world x).
-    const d = new Vector3(e.x - 0.4, 0, e.z - 2.3);
+    // Reception desk ahead on the left, its striped front facing the door, a white pillar beside it
+    box(to.white, 0.45, WALL_H, 0.45, 0.35, WALL_H / 2, -3.7);
+    block(0.35, -3.7, 0.23, 0.23);
+    const dx = -1.2;
+    const dz = -3.1;
+    // Desk-local x runs from the work side to the front (towards the door), local z along its length
     const at = (list: BufferGeometry[], sx: number, sy: number, sz: number, x: number, y: number, z: number) =>
-      box(list, sz, sy, sx, d.x - e.x + z, y, d.z - e.z + x);
+      box(list, sz, sy, sx, dx + z, y, dz + x);
     const L = 1.6;
     at(to.wood, 0.04, 1.08, L, 0.29, 0.54, 0); // tall front
     for (const y of [0.32, 0.52, 0.72]) at(to.accent, 0.006, 0.035, L - 0.12, 0.313, y, 0);
@@ -759,7 +785,7 @@ export class LibraryScene {
       [-0.75, 0.35],
     ] as const)
       at(to.dark, 0.025, 0.45, 0.025, x, 0.225, z);
-    this.obstacles.push({ c: d.clone().setZ(d.z - 0.25), hx: L / 2, hz: 0.6 });
+    block(dx, dz - 0.25, L / 2, 0.6);
 
     const el = document.createElement("div");
     el.className = "scene-label scene-label-entry";
@@ -777,22 +803,52 @@ export class LibraryScene {
     const cols = Math.ceil((max.x - min.x) / CELL);
     const rows = Math.ceil((max.z - min.z) / CELL);
     const blocked = new Uint8Array(cols * rows);
-    const p = new Vector3();
-    for (let j = 0; j < rows; j++)
-      for (let i = 0; i < cols; i++) {
-        p.set(min.x + (i + 0.5) * CELL, 0, min.z + (j + 0.5) * CELL);
-        const hit =
-          [...this.columns.values()].some((col) => {
-            const dx = p.x - col.center.x;
-            const dz = p.z - col.center.z;
-            const lx = dx * Math.cos(col.angle) - dz * Math.sin(col.angle);
-            const lz = dx * Math.sin(col.angle) + dz * Math.cos(col.angle);
-            return Math.abs(lx) < col.width / 2 + 0.25 && Math.abs(lz) < col.depth / 2 + 0.25;
-          }) ||
-          this.tableSpots.some((t) => Math.hypot(p.x - t.x, p.z - t.z) < 1.2) ||
-          this.obstacles.some((o) => Math.abs(p.x - o.c.x) < o.hx + 0.2 && Math.abs(p.z - o.c.z) < o.hz + 0.2);
-        if (hit) blocked[j * cols + i] = 1;
-      }
+    // Mark the cells inside each obstacle's reach, testing only its bounding box
+    const mark = (cx: number, cz: number, reach: number, inside: (x: number, z: number) => boolean) => {
+      const i0 = Math.max(0, Math.floor((cx - reach - min.x) / CELL));
+      const i1 = Math.min(cols - 1, Math.floor((cx + reach - min.x) / CELL));
+      const j0 = Math.max(0, Math.floor((cz - reach - min.z) / CELL));
+      const j1 = Math.min(rows - 1, Math.floor((cz + reach - min.z) / CELL));
+      for (let j = j0; j <= j1; j++)
+        for (let i = i0; i <= i1; i++)
+          if (inside(min.x + (i + 0.5) * CELL, min.z + (j + 0.5) * CELL)) blocked[j * cols + i] = 1;
+    };
+    for (const col of this.columns.values()) {
+      const cos = Math.cos(col.angle);
+      const sin = Math.sin(col.angle);
+      const hw = col.width / 2 + 0.25;
+      const hd = col.depth / 2 + 0.25;
+      mark(col.center.x, col.center.z, Math.hypot(hw, hd), (x, z) => {
+        const dx = x - col.center.x;
+        const dz = z - col.center.z;
+        return Math.abs(dx * cos - dz * sin) < hw && Math.abs(dx * sin + dz * cos) < hd;
+      });
+    }
+    for (const poly of this.closed) {
+      const xs = poly.map((p) => p.x);
+      const zs = poly.map((p) => p.z);
+      const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+      const cz = (Math.min(...zs) + Math.max(...zs)) / 2;
+      const reach = Math.max(Math.max(...xs) - cx, Math.max(...zs) - cz);
+      // Even-odd rule: a point is inside when a ray from it crosses the outline an odd number of times
+      mark(cx, cz, reach, (x, z) => {
+        let inside = false;
+        for (let k = 0, l = poly.length - 1; k < poly.length; l = k++) {
+          const a = poly[k]!;
+          const b = poly[l]!;
+          if (a.z > z !== b.z > z && x < ((b.x - a.x) * (z - a.z)) / (b.z - a.z) + a.x) inside = !inside;
+        }
+        return inside;
+      });
+    }
+    for (const t of this.tableSpots) mark(t.x, t.z, 1.2, (x, z) => Math.hypot(x - t.x, z - t.z) < 1.2);
+    for (const o of this.obstacles)
+      mark(
+        o.c.x,
+        o.c.z,
+        Math.max(o.hx, o.hz) + 0.2,
+        (x, z) => Math.abs(x - o.c.x) < o.hx + 0.2 && Math.abs(z - o.c.z) < o.hz + 0.2,
+      );
     this.walk = { blocked, cols, rows };
     return this.walk;
   }
@@ -820,7 +876,7 @@ export class LibraryScene {
       return null;
     };
     const door = this.entrance.at;
-    const start = near(cell(door.clone().setZ(door.z - 0.45)));
+    const start = near(cell(door.clone().addScaledVector(this.entrance.dir, 0.45)));
     const goal = near(cell(col.center.clone().addScaledVector(col.front, col.depth / 2 + 0.5)));
     const path = start && goal && findPath(blocked, cols, rows, start, goal);
     if (!path) return;

@@ -1,7 +1,7 @@
-// Offline-first caching. Hashed build files never change, so they come straight from the cache;
-// pages and data files are served from the cache and refreshed in the background.
+// Hashed build files never change, so they come straight from the cache. Pages and data files go
+// to the network first, so a new deploy shows at once; the cached copy is the offline fallback.
 // Supabase requests are not touched: the app caches those rows in IndexedDB itself.
-const CACHE = "bm-library-v1";
+const CACHE = "bm-library-v2";
 
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => {
@@ -25,11 +25,9 @@ self.addEventListener("fetch", (e) => {
     e.respondWith(caches.match(req).then((hit) => hit || fetchAndStore(req)));
   } else {
     e.respondWith(
-      caches.match(req, { ignoreSearch: req.mode === "navigate" }).then((hit) => {
-        const fresh = fetchAndStore(req);
-        if (hit) fresh.catch(() => {}); // offline: the cached copy is enough
-        return hit || fresh;
-      }),
+      fetchAndStore(req).catch(() =>
+        caches.match(req, { ignoreSearch: req.mode === "navigate" }).then((hit) => hit || Response.error()),
+      ),
     );
   }
 });

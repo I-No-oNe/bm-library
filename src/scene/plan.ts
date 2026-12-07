@@ -13,8 +13,8 @@ export interface Plan {
   plinths: Shape[];
   /** closed or unused areas */
   blocks: Shape[];
-  /** middle of the entrance door, the lobby towards -y; its wall runs along y from wall[0] to wall[1] */
-  entrance?: { x: number; y: number; width: number; wall: [number, number] };
+  /** middle of the entrance door and the direction you walk in (unit vector in plan units) */
+  entrance?: { x: number; y: number; dx: number; dy: number };
 }
 
 export function parsePlan(svgText: string): Plan {
@@ -25,8 +25,8 @@ export function parsePlan(svgText: string): Plan {
   const door = svg.querySelector("#entrance");
   if (door) {
     const n = (a: string) => Number(door.getAttribute(a) || 0);
-    const [from = n("x"), to = n("x") + n("width")] = (door.getAttribute("data-wall") || "").split(" ").map(Number);
-    plan.entrance = { x: n("x") + n("width") / 2, y: n("y") + n("height") / 2, width: n("width"), wall: [from, to] };
+    const [dx = 0, dy = -1] = (door.getAttribute("data-in") || "").split(" ").map(Number);
+    plan.entrance = { x: n("x") + n("width") / 2, y: n("y") + n("height") / 2, dx, dy };
   }
   const lobby = door?.getAttribute("data-lobby"); // the area the door opens into is open floor, not closed
 
